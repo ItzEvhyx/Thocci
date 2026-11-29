@@ -40,6 +40,7 @@ const UI_ICONS = [
   "volume",
   "pin",
   "pin-filled",
+  "trash",
 ];
 
 const iconMap = new Map();

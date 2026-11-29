@@ -432,6 +432,59 @@ pub fn import_wav(wav_path: &Path, custom_name: Option<&str>) -> Result<PackCata
     persist_result
 }
 
+/// Permanently delete a user-imported soundpack directory from `paths::soundpacks_dir()`.
+///
+/// Built-in soundpacks and unsafe or unknown pack IDs are always rejected.
+pub fn delete_imported_pack(pack_id: &str) -> Result<PackCatalogEntry> {
+    let id = pack_id.trim();
+    if id.is_empty() {
+        return Err(Error::new("Soundpack ID cannot be empty."));
+    }
+    if is_builtin(id) {
+        return Err(Error::new("Built-in soundpacks cannot be deleted."));
+    }
+    if !is_safe_pack_id(id) {
+        return Err(Error::new(format!("Invalid soundpack ID '{id}'.")));
+    }
+
+    let dir = imported_pack_dir(id)
+        .ok_or_else(|| Error::new(format!("Imported soundpack '{id}' was not found.")))?;
+    let meta = fs::symlink_metadata(&dir).map_err(|err| {
+        Error::new(format!(
+            "Could not inspect soundpack directory '{}': {err}",
+            dir.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(Error::new(format!(
+            "Refusing to delete non-directory soundpack path '{}'.",
+            dir.display()
+        )));
+    }
+
+    let entry = list_imported_packs()
+        .into_iter()
+        .find(|pack| pack.id == id)
+        .unwrap_or_else(|| PackCatalogEntry {
+            id: id.to_owned(),
+            display_name: id.to_owned(),
+            subtitle: "Imported WAV".to_owned(),
+            raw_name: id.to_owned(),
+            origin: PackOrigin::Imported,
+            source: "Imported WAVs",
+            is_default: false,
+        });
+
+    fs::remove_dir_all(&dir).map_err(|err| {
+        Error::new(format!(
+            "Could not delete soundpack '{}': {err}",
+            entry.display_name
+        ))
+    })?;
+
+    Ok(entry)
+}
+
 fn humanize_stem(stem: &str) -> String {
     let cleaned: String = stem
         .chars()
@@ -1476,5 +1529,34 @@ mod tests {
         for f in [&empty, &txt, &bad, &too_long] {
             let _ = std::fs::remove_file(f);
         }
+    }
+
+    #[test]
+    fn deletes_imported_pack_and_rejects_builtins_and_unsafe_ids() {
+        let _guard = crate::paths::test_support::isolated_state();
+        let tmp_wav = crate::paths::state_dir().join("delete_me_click.wav");
+        std::fs::write(&tmp_wav, make_pcm_wav(44_100, 2_205)).unwrap();
+
+        let entry = import_wav(&tmp_wav, Some("Delete Me Click")).expect("import succeeds");
+        assert!(is_imported_pack(&entry.id));
+
+        // Built-in, empty, path-traversal, and unknown IDs must be rejected.
+        assert!(delete_imported_pack(DEFAULT_PACK_ID).is_err());
+        assert!(delete_imported_pack("creamy").is_err());
+        assert!(delete_imported_pack("").is_err());
+        assert!(delete_imported_pack("../soundpacks").is_err());
+        assert!(delete_imported_pack("imported-does-not-exist").is_err());
+
+        // Valid imported pack deletes cleanly and disappears from catalog.
+        let deleted = delete_imported_pack(&entry.id).expect("delete succeeds");
+        assert_eq!(deleted.id, entry.id);
+        assert_eq!(deleted.display_name, "Delete Me Click");
+        assert!(!is_imported_pack(&entry.id));
+        assert!(!list_imported_packs().iter().any(|p| p.id == entry.id));
+
+        // Deleting the same ID a second time fails cleanly.
+        assert!(delete_imported_pack(&entry.id).is_err());
+
+        let _ = std::fs::remove_file(&tmp_wav);
     }
 }

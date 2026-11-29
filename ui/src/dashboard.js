@@ -24,23 +24,19 @@ import { mountMascotStage } from "./stage.js";
 import { mountTypingGame } from "./typing-game.js";
 
 export const APP_RELEASE_NOTES = {
-  version: "1.1.2",
-  previousVersion: "1.1.1",
+  version: "1.1.3",
+  previousVersion: "1.1.2",
   added: [
-    "Version & changelog summary at the top of this Setup guide showing your current version and what changed from the previous release.",
-    "Paired key sound fallbacks so omitted keys (such as Numpad Enter, right-side modifiers, and Caps Lock in minimal packs) inherit the matching key sound instead of a generic letter click.",
+    "Delete imported soundpacks directly from the Imported WAVs section in the Soundpacks sidebar with a confirmation prompt.",
   ],
   changed: [
-    "Trackpad zoom & gesture filtering: Windows trackpad pinch-to-zoom and synthetic gesture events no longer trigger phantom clicks.",
-    "Full keyboard sound coverage: Caps Lock, Num Lock, Scroll Lock, and Super/Win/Command now play their soundpack audio across Windows, macOS, and Linux.",
+    "Deleting an active or pinned imported soundpack automatically switches playback back to Cherry MX Black and removes it from Favourites and Quick Actions.",
   ],
-  removed: [
-    "Legacy ignore list that silently blocked Caps Lock, Num Lock, Scroll Lock, and Super/Win/Command presses across all soundpacks.",
-  ],
+  removed: [],
 };
 
 export function renderSetupGuideReleaseSection(appVersion, releaseNotes = APP_RELEASE_NOTES) {
-  const currentVersion = String(appVersion || releaseNotes.version || "1.1.2").replace(/^v/i, "");
+  const currentVersion = String(appVersion || releaseNotes.version || "1.1.3").replace(/^v/i, "");
   const prevVersion = String(releaseNotes.previousVersion || "").replace(/^v/i, "");
   const groups = [
     { key: "added", label: "Added", items: releaseNotes.added || [] },
@@ -154,6 +150,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
   let isSwitchingPack = false;
   let isSavingStereo = false;
   let isImporting = false;
+  let isDeletingPack = false;
   let volumeDragging = false;
 
   // Fetch Wayland layer-shell placement & initial engine state BEFORE painting
@@ -439,6 +436,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
         </div>
       </main>
       <div id="setupGuideModal" class="modal-backdrop" hidden></div>
+      <div id="deletePackModal" class="modal-backdrop" hidden></div>
       <div id="fileDialogScrim" class="file-dialog-scrim" aria-hidden="true" hidden></div>
       <div id="pinFeedback" class="pin-feedback" role="status" aria-live="polite" hidden></div>
     </div>
@@ -479,8 +477,13 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
   const typedFlyLayer = root.querySelector("#typedFlyLayer");
   const workspaceInner = root.querySelector(".workspace-inner");
   const setupGuideModal = root.querySelector("#setupGuideModal");
+  const deletePackModal = root.querySelector("#deletePackModal");
   const fileDialogScrim = root.querySelector("#fileDialogScrim");
   const pinFeedback = root.querySelector("#pinFeedback");
+
+  function isAnyModalOpen() {
+    return !setupGuideModal.hidden || !deletePackModal.hidden;
+  }
 
   // Prevent pointer clicks on buttons / switches / sliders from leaving sticky DOM
   // focus (and `:focus-visible` highlights) so Space / Enter immediately return to
@@ -837,7 +840,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
 
   function spawnTypedChar({ char, action, keyRect }) {
     if (!typedFlyLayer || !workspaceInner || !stageCard) return;
-    if (!setupGuideModal.hidden) return;
+    if (isAnyModalOpen()) return;
 
     if (action === "backspace") {
       const last = activeTypedTokens[activeTypedTokens.length - 1];
@@ -1010,7 +1013,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
   // Prevent Space / Backspace / slash / quote from scrolling or triggering focused controls while sprinting
   function handleTypingGameGuard(ev) {
     if (!typingGame || typingGame.getPhase() !== "playing") return;
-    if (!setupGuideModal.hidden) return;
+    if (isAnyModalOpen()) return;
     const tag = ev.target?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA") return;
     if (ev.code === "Space" || ev.key === " " || ev.key === "'" || ev.key === "/" || ev.key === "Backspace") {
@@ -1034,7 +1037,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
   const keyboard = await mountInteractiveKeyboard(keyboardCard, {
     onVisualActivity() {
       if (!status.running) return;
-      if (!typingGame && !stageSwapping && setupGuideModal.hidden) {
+      if (!typingGame && !stageSwapping && !isAnyModalOpen()) {
         stage.reactToKeystroke();
         trinket?.reactToKeystroke();
       }
@@ -1050,7 +1053,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
     onKeyTyped(info) {
       if (!status.running) return;
       if (typingGame) {
-        if (setupGuideModal.hidden) {
+        if (!isAnyModalOpen()) {
           typingGame.handleInput(info);
         }
         return;
@@ -1252,6 +1255,9 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
       if (typingGame) {
         closeTypingChallenge();
       }
+      if (!deletePackModal.hidden && !isDeletingPack) {
+        closeDeletePackModal({ restoreFocus: false });
+      }
       if (sidebarView === "soundpacks") {
         setSidebarView("settings", { animate: true, manageFocus: false });
       }
@@ -1362,9 +1368,12 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
       return;
     }
 
-    const renderCard = (pack) =>
+    const renderCard = (pack, { allowDelete = false } = {}) =>
       renderPackCard(pack, status.pack, pinnedSet.has(pack.id), {
-        disabled: isSwitchingPack,
+        disabled: isSwitchingPack || isDeletingPack,
+        pinDisabled: isDeletingPack,
+        allowDelete,
+        deleteDisabled: isDeletingPack,
       });
 
     const favouritesHtml =
@@ -1379,7 +1388,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
         </div>
         ${
           matchingFavourites.length > 0
-            ? matchingFavourites.map(renderCard).join("")
+            ? matchingFavourites.map((pack) => renderCard(pack)).join("")
             : `<div class="sp-empty"><p class="sp-empty-text">Pin a soundpack to add it here.</p></div>`
         }
       </section>
@@ -1397,7 +1406,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
             <span>${escapeHtml(source)}</span>
             <span>${escapeHtml(countLabel)}</span>
           </div>
-          ${items.map(renderCard).join("")}
+          ${items.map((pack) => renderCard(pack, { allowDelete: pack.origin === "imported" })).join("")}
         </section>
       `;
     });
@@ -1408,8 +1417,14 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
   spListScroll.addEventListener("click", (event) => {
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
+    const deleteBtn = target.closest("[data-delete-id]");
+    if (deleteBtn && !deleteBtn.disabled) {
+      const packId = deleteBtn.dataset.deleteId;
+      if (packId) openDeletePackModal(packId, { focusCancel: event.detail === 0 });
+      return;
+    }
     const pinBtn = target.closest("[data-pin-id]");
-    if (pinBtn) {
+    if (pinBtn && !pinBtn.disabled) {
       void togglePin(pinBtn.dataset.pinId);
       return;
     }
@@ -1977,7 +1992,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
             <h3>2. Soundpacks &amp; local WAV import</h3>
             <ul>
               <li>Enable Thocci to hear physical keystrokes or click any key on the keyboard to audition the active soundpack.</li>
-              <li>Use <strong>Import WAV</strong> to add any local <code class="guide-code">.wav</code> clip (up to 10 s / 10 MB). Imported packs stay on your device and work in both the GUI and <code class="guide-code">thocci</code> CLI.</li>
+              <li>Use <strong>Import WAV</strong> to add any local <code class="guide-code">.wav</code> clip (up to 10 s / 10 MB). Imported packs appear under <strong>Imported WAVs</strong>, work in both the GUI and <code class="guide-code">thocci</code> CLI, and can be deleted anytime from their card.</li>
               <li>Changes stay synchronized with the CLI: try <code class="guide-code">thocci status</code>, <code class="guide-code">thocci packs</code>, or <code class="guide-code">thocci volume 60</code>.</li>
             </ul>
           </section>
@@ -2142,9 +2157,203 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
     if (ev.target === setupGuideModal) closeSetupGuide({ restoreFocus: false });
   });
 
+  // ── Delete Imported Soundpack Confirmation Modal ──────────────────────────
+  let deleteModalOpenedByKeyboard = false;
+  let deleteModalAnimTimer = null;
+  let isClosingDeleteModal = false;
+  let pendingDeletePackId = null;
+
+  function openDeletePackModal(packId, { focusCancel = false } = {}) {
+    if (isDeletingPack) return;
+    const pack = findPackById(packId);
+    if (!pack || pack.origin !== "imported") return;
+
+    deleteModalOpenedByKeyboard = Boolean(focusCancel);
+    pendingDeletePackId = pack.id;
+    isClosingDeleteModal = false;
+    if (deleteModalAnimTimer) {
+      clearTimeout(deleteModalAnimTimer);
+      deleteModalAnimTimer = null;
+    }
+
+    const isActivePack = status.pack === pack.id || status.saved_pack === pack.id;
+    const defaultPack = findPackById("cherry-mx");
+    const fallbackLabel = defaultPack ? defaultPack.display_name : "Cherry MX Black";
+
+    deletePackModal.classList.remove("is-closing", "is-entering");
+    deletePackModal.hidden = false;
+    deletePackModal.innerHTML = `
+      <div class="modal-card modal-card--compact" role="dialog" aria-modal="true" aria-labelledby="deletePackHeading">
+        <header class="modal-header">
+          <h2 id="deletePackHeading" class="modal-title modal-title--compact">Delete soundpack?</h2>
+          <button id="deleteModalCloseTop" type="button" class="modal-close" aria-label="Cancel deleting soundpack">×</button>
+        </header>
+        <div class="modal-body modal-body--compact">
+          <p class="delete-modal-copy">
+            Remove <strong>${escapeHtml(pack.display_name)}</strong> from your Imported WAVs? This permanently deletes the imported soundpack from this device.
+          </p>
+          ${
+            isActivePack
+              ? `<p class="delete-modal-note">Because this soundpack is active, Thocci will switch back to <strong>${escapeHtml(fallbackLabel)}</strong>.</p>`
+              : ""
+          }
+        </div>
+        <footer class="modal-footer modal-footer--end">
+          <button id="deleteModalCancelBtn" type="button" class="btn-secondary">Cancel</button>
+          <button id="deleteModalConfirmBtn" type="button" class="btn-danger">Delete soundpack</button>
+        </footer>
+      </div>
+    `;
+
+    const closeTopBtn = deletePackModal.querySelector("#deleteModalCloseTop");
+    const cancelBtn = deletePackModal.querySelector("#deleteModalCancelBtn");
+    const confirmBtn = deletePackModal.querySelector("#deleteModalConfirmBtn");
+
+    closeTopBtn?.addEventListener("click", (ev) => {
+      if (!isDeletingPack) closeDeletePackModal({ restoreFocus: ev.detail === 0 });
+    });
+    cancelBtn?.addEventListener("click", (ev) => {
+      if (!isDeletingPack) closeDeletePackModal({ restoreFocus: ev.detail === 0 });
+    });
+    confirmBtn?.addEventListener("click", () => {
+      void confirmDeleteImportedPack(pack, { closeTopBtn, cancelBtn, confirmBtn });
+    });
+
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!reducedMotion) {
+      void deletePackModal.offsetWidth;
+      deletePackModal.classList.add("is-entering");
+      deleteModalAnimTimer = setTimeout(() => {
+        deletePackModal.classList.remove("is-entering");
+        deleteModalAnimTimer = null;
+      }, 380);
+    }
+
+    if (focusCancel) {
+      cancelBtn?.focus({ preventScroll: true });
+    } else {
+      blurActiveElement(null);
+    }
+  }
+
+  function closeDeletePackModal({ restoreFocus = false, deleted = false } = {}) {
+    if (deletePackModal.hidden || isClosingDeleteModal) return;
+    if (deleteModalAnimTimer) {
+      clearTimeout(deleteModalAnimTimer);
+      deleteModalAnimTimer = null;
+    }
+
+    const restorePackId = pendingDeletePackId;
+    const finalizeClose = () => {
+      isClosingDeleteModal = false;
+      pendingDeletePackId = null;
+      deletePackModal.classList.remove("is-entering", "is-closing");
+      deletePackModal.hidden = true;
+      deletePackModal.innerHTML = "";
+      if (restoreFocus && sidebarView === "soundpacks") {
+        if (!deleted && restorePackId) {
+          const escapedId =
+            typeof CSS !== "undefined" && typeof CSS.escape === "function"
+              ? CSS.escape(restorePackId)
+              : String(restorePackId).replace(/["\\]/g, "\\$&");
+          const sameBtn = spListScroll.querySelector(`[data-delete-id="${escapedId}"]`);
+          if (sameBtn) {
+            sameBtn.focus({ preventScroll: true });
+            return;
+          }
+        }
+        const nextFocus =
+          spListScroll.querySelector("[data-delete-id]:not([disabled])") ||
+          spListScroll.querySelector("[data-pack-id]:not([disabled])") ||
+          spSearchInput;
+        nextFocus?.focus?.({ preventScroll: true });
+      } else {
+        blurActiveElement(null);
+      }
+    };
+
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reducedMotion) {
+      finalizeClose();
+      return;
+    }
+
+    isClosingDeleteModal = true;
+    deletePackModal.classList.remove("is-entering");
+    void deletePackModal.offsetWidth;
+    deletePackModal.classList.add("is-closing");
+    deleteModalAnimTimer = setTimeout(() => {
+      deleteModalAnimTimer = null;
+      finalizeClose();
+    }, 175);
+  }
+
+  async function confirmDeleteImportedPack(pack, { closeTopBtn, cancelBtn, confirmBtn }) {
+    if (isDeletingPack) return;
+    isDeletingPack = true;
+    if (closeTopBtn) closeTopBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
+    if (confirmBtn) {
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = "Deleting…";
+    }
+    renderCatalogList();
+
+    try {
+      const result = await api.deleteImportedPack(pack.id);
+      if (Array.isArray(result?.catalog)) {
+        catalog = result.catalog;
+      }
+      if (result?.status) {
+        status = result.status;
+      }
+      if (result?.prefs) {
+        prefs = {
+          ...prefs,
+          ...result.prefs,
+          pinned_packs: Array.isArray(result.prefs.pinned_packs) ? [...result.prefs.pinned_packs] : [],
+        };
+      }
+      isDeletingPack = false;
+      closeDeletePackModal({ restoreFocus: deleteModalOpenedByKeyboard, deleted: true });
+      renderStatus();
+
+      const deletedName = result?.deleted?.display_name || pack.display_name;
+      if (result?.switched_to_default) {
+        const activeEntry = findPackById(status.pack);
+        const activeLabel = activeEntry ? activeEntry.display_name : status.pack;
+        setBanner("success", `Deleted “${deletedName}” and switched back to ${activeLabel}.`, {
+          autoClearMs: 5000,
+        });
+      } else {
+        setBanner("success", `Deleted “${deletedName}” from your library.`, {
+          autoClearMs: 4500,
+        });
+      }
+    } catch (err) {
+      isDeletingPack = false;
+      closeDeletePackModal({ restoreFocus: deleteModalOpenedByKeyboard, deleted: false });
+      await reconcileAll();
+      setBanner("error", `Could not delete soundpack: ${String(err)}`);
+    }
+  }
+
+  deletePackModal.addEventListener("click", (ev) => {
+    if (ev.target === deletePackModal && !isDeletingPack) {
+      closeDeletePackModal({ restoreFocus: false });
+    }
+  });
+
   // Global keyboard shortcuts (Escape closes modal or Soundpacks sidebar)
   function handleDashboardKeyDown(ev) {
     if (ev.key === "Escape") {
+      if (!deletePackModal.hidden) {
+        ev.preventDefault();
+        if (!isDeletingPack) {
+          closeDeletePackModal({ restoreFocus: deleteModalOpenedByKeyboard });
+        }
+        return;
+      }
       if (!setupGuideModal.hidden) {
         ev.preventDefault();
         closeSetupGuide({ restoreFocus: setupGuideOpenedByKeyboard });
@@ -2258,6 +2467,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
       if (entranceTimer) clearTimeout(entranceTimer);
       if (closeAnimTimer) clearTimeout(closeAnimTimer);
       if (modalAnimTimer) clearTimeout(modalAnimTimer);
+      if (deleteModalAnimTimer) clearTimeout(deleteModalAnimTimer);
       if (stageSwapTimer) clearTimeout(stageSwapTimer);
       if (updateCheckTimer) clearTimeout(updateCheckTimer);
       if (pinFeedbackTimer) clearTimeout(pinFeedbackTimer);

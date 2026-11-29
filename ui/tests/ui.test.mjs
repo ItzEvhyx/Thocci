@@ -709,19 +709,17 @@ test("favourites, pin icons, silent onboarding, and flat warning feedback match 
 });
 
 test("setup guide displays current app version and Added/Changed/Removed changelog at the top", async () => {
-  assert.equal(APP_RELEASE_NOTES.version, "1.1.2");
-  assert.equal(APP_RELEASE_NOTES.previousVersion, "1.1.1");
+  assert.equal(APP_RELEASE_NOTES.version, "1.1.3");
+  assert.equal(APP_RELEASE_NOTES.previousVersion, "1.1.2");
   assert.ok(APP_RELEASE_NOTES.added.length > 0);
   assert.ok(APP_RELEASE_NOTES.changed.length > 0);
-  assert.ok(APP_RELEASE_NOTES.removed.length > 0);
 
-  const sectionHtml = renderSetupGuideReleaseSection("1.1.2");
-  assert.match(sectionHtml, /class="guide-version-pill">v1\.1\.2</);
-  assert.match(sectionHtml, /Changes from v1\.1\.1/);
+  const sectionHtml = renderSetupGuideReleaseSection("1.1.3");
+  assert.match(sectionHtml, /class="guide-version-pill">v1\.1\.3</);
+  assert.match(sectionHtml, /Changes from v1\.1\.2/);
   assert.match(sectionHtml, /guide-change-tag--added">Added</);
   assert.match(sectionHtml, /guide-change-tag--changed">Changed</);
-  assert.match(sectionHtml, /guide-change-tag--removed">Removed</);
-  assert.match(sectionHtml, /pinch-to-zoom/i);
+  assert.match(sectionHtml, /Delete imported soundpacks/i);
 
   const dashboardSrc = fs.readFileSync(path.join(root, "ui", "src", "dashboard.js"), "utf8");
   const releaseIdx = dashboardSrc.indexOf("${renderSetupGuideReleaseSection(currentAppVersion)}");
@@ -735,7 +733,79 @@ test("setup guide displays current app version and Added/Changed/Removed changel
   globalThis.window = {};
   try {
     const platform = await api.getPlatformInfo();
-    assert.equal(platform.app_version, "1.1.2");
+    assert.equal(platform.app_version, "1.1.3");
+  } finally {
+    if (prevWindow === undefined) {
+      delete globalThis.window;
+    } else {
+      globalThis.window = prevWindow;
+    }
+  }
+});
+
+test("imported soundpack delete button is scoped to imported packs and deletion cleans up catalog, pins, and active pack", async () => {
+  assert.ok(fs.existsSync(path.join(root, "assets", "desktop", "icons", "trash.svg")));
+
+  const importedPack = {
+    id: "imported-my-thock",
+    display_name: "My Thock",
+    subtitle: "Imported WAV · 90 ms",
+    origin: "imported",
+    source: "Imported WAVs",
+  };
+  const builtinPack = {
+    id: "creamy",
+    display_name: "Creamy",
+    subtitle: "Soft and muted",
+    origin: "builtin",
+    source: "Original library",
+  };
+
+  // Imported pack in Imported WAVs section shows delete control
+  const importedCardWithDelete = renderPackCard(importedPack, "cherry-mx", false, {
+    allowDelete: true,
+  });
+  assert.match(importedCardWithDelete, /class="pack-card" data-active="false" data-has-delete="true"/);
+  assert.match(
+    importedCardWithDelete,
+    /class="pack-delete" data-delete-id="imported-my-thock"[\s\S]*aria-label="Delete My Thock"/,
+  );
+
+  // Imported pack in Favourites / Quick Actions (allowDelete false) omits delete control
+  const importedCardNoDelete = renderPackCard(importedPack, "cherry-mx", true, {
+    allowDelete: false,
+  });
+  assert.equal(importedCardNoDelete.includes("data-delete-id"), false);
+
+  // Built-in pack never renders delete control even when allowDelete is true
+  const builtinCard = renderPackCard(builtinPack, "creamy", false, {
+    allowDelete: true,
+  });
+  assert.equal(builtinCard.includes("data-delete-id"), false);
+  assert.equal(builtinCard.includes('data-has-delete="true"'), false);
+
+  // Bridge mock: import -> pin -> activate -> delete -> falls back to cherry-mx & unpins
+  const prevWindow = globalThis.window;
+  globalThis.window = {};
+  try {
+    const imported = await api.importWavPack("/tmp/my_thock.wav", "My Thock");
+    assert.equal(imported.imported.origin, "imported");
+    const newId = imported.imported.id;
+
+    await api.setPackPinned(newId, true);
+    await api.setPack(newId);
+    assert.equal((await api.getStatus()).pack, newId);
+
+    // Built-in deletion must reject cleanly
+    await assert.rejects(() => api.deleteImportedPack("creamy"), /Built-in soundpacks cannot be deleted/);
+
+    const deleted = await api.deleteImportedPack(newId);
+    assert.equal(deleted.deleted.id, newId);
+    assert.equal(deleted.switched_to_default, true);
+    assert.equal(deleted.status.pack, "cherry-mx");
+    assert.equal(deleted.status.saved_pack, "cherry-mx");
+    assert.equal(deleted.catalog.some((p) => p.id === newId), false);
+    assert.equal(deleted.prefs.pinned_packs.includes(newId), false);
   } finally {
     if (prevWindow === undefined) {
       delete globalThis.window;

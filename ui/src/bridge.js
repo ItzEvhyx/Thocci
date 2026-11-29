@@ -163,7 +163,7 @@ async function call(cmd, args = {}) {
       return Math.max(320, Math.min(600, Math.round(Number(args.height) || 320)));
     case "get_platform_info":
       return {
-        app_version: "1.1.2",
+        app_version: "1.1.3",
         os: "linux",
         arch: "x86_64",
         session_type: "browser-preview",
@@ -182,10 +182,67 @@ async function call(cmd, args = {}) {
       return null;
     case "pick_and_import_wav":
       return null;
+    case "import_wav_pack": {
+      const base = String(args.name || args.path || "Custom WAV")
+        .replace(/^.*[\\/]/, "")
+        .replace(/\.wav$/i, "")
+        .trim() || "Custom WAV";
+      const slug = base.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "custom-wav";
+      let id = `imported-${slug}`;
+      let suffix = 2;
+      while (mockState.catalog.some((p) => p.id === id)) {
+        id = `imported-${slug}-${suffix++}`;
+      }
+      const imported = {
+        id,
+        display_name: base,
+        subtitle: "Imported WAV · 80 ms",
+        raw_name: base,
+        origin: "imported",
+        source: "Imported WAVs",
+        is_default: false,
+      };
+      mockState.catalog.push(imported);
+      return {
+        imported,
+        catalog: [...mockState.catalog],
+        status: { ...mockState.status },
+      };
+    }
+    case "delete_imported_pack": {
+      const id = String(args.packId ?? "").trim();
+      const idx = mockState.catalog.findIndex((p) => p.id === id);
+      if (idx === -1) {
+        throw new Error(`Imported soundpack '${id}' was not found.`);
+      }
+      const entry = mockState.catalog[idx];
+      if (entry.origin !== "imported") {
+        throw new Error("Built-in soundpacks cannot be deleted.");
+      }
+      mockState.catalog.splice(idx, 1);
+      const pinIdx = mockState.prefs.pinned_packs.indexOf(id);
+      if (pinIdx !== -1) {
+        mockState.prefs.pinned_packs.splice(pinIdx, 1);
+        saveMockPins(mockState.prefs.pinned_packs);
+      }
+      let switched_to_default = false;
+      if (mockState.status.pack === id || mockState.status.saved_pack === id) {
+        mockState.status.pack = "cherry-mx";
+        mockState.status.saved_pack = "cherry-mx";
+        switched_to_default = true;
+      }
+      return {
+        deleted: entry,
+        switched_to_default,
+        catalog: [...mockState.catalog],
+        status: { ...mockState.status },
+        prefs: { ...mockState.prefs, pinned_packs: [...mockState.prefs.pinned_packs] },
+      };
+    }
     case "check_for_update":
       return {
         available: false,
-        currentVersion: "1.1.2",
+        currentVersion: "1.1.3",
         version: null,
         notes: null,
       };
@@ -207,6 +264,7 @@ export const api = {
   setStereo: (enabled) => call("set_stereo", { enabled }),
   pickAndImportWav: () => call("pick_and_import_wav"),
   importWavPack: (path, name = null) => call("import_wav_pack", { path, name }),
+  deleteImportedPack: (packId) => call("delete_imported_pack", { packId }),
   playPreview: (code = null, kind = "down") => call("play_preview", { code, kind }),
   getUiPrefs: () => call("get_ui_prefs"),
   saveUiPrefs: (prefsUpdate) => call("save_ui_prefs", { prefsUpdate }),

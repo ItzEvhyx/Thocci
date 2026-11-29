@@ -45,16 +45,22 @@ export function resolvePinnedPacks(pinnedIds, catalog) {
 }
 
 /**
- * Render one soundpack card with sibling select and pin/unpin buttons.
+ * Render one soundpack card with sibling select, pin/unpin, and optional delete buttons.
  */
-export function renderPackCard(pack, activeId, isPinned, { disabled = false, pinDisabled = false } = {}) {
+export function renderPackCard(
+  pack,
+  activeId,
+  isPinned,
+  { disabled = false, pinDisabled = false, allowDelete = false, deleteDisabled = false } = {},
+) {
   const id = escapeMarkup(pack.id);
   const name = escapeMarkup(pack.display_name);
   const subtitle = escapeMarkup(pack.subtitle);
   const active = pack.id === activeId;
   const pinAction = isPinned ? "Unpin" : "Pin";
+  const canDelete = Boolean(allowDelete && pack.origin === "imported");
   return `
-    <div class="pack-card" data-active="${active}">
+    <div class="pack-card" data-active="${active}"${canDelete ? ' data-has-delete="true"' : ""}>
       <button type="button" class="sp-item" data-pack-id="${id}"
               aria-current="${active}" aria-label="${name}"
               title="${name}" ${disabled ? "disabled" : ""}>
@@ -70,6 +76,14 @@ export function renderPackCard(pack, activeId, isPinned, { disabled = false, pin
               title="${pinAction} ${name}" ${pinDisabled ? "disabled" : ""}>
         ${iconMarkup(isPinned ? "pin-filled" : "pin")}
       </button>
+      ${
+        canDelete
+          ? `<button type="button" class="pack-delete" data-delete-id="${id}"
+              aria-label="Delete ${name}" title="Delete ${name}" ${deleteDisabled ? "disabled" : ""}>
+        ${iconMarkup("trash")}
+      </button>`
+          : ""
+      }
     </div>
   `;
 }
@@ -89,7 +103,11 @@ export function replaceCards(list, markup, fallback = null) {
 
   if (inside) {
     sectionLabel = active.closest(".sp-section")?.getAttribute("aria-label") ?? null;
-    attr = active.hasAttribute("data-pin-id") ? "data-pin-id" : "data-pack-id";
+    attr = active.hasAttribute("data-delete-id")
+      ? "data-delete-id"
+      : active.hasAttribute("data-pin-id")
+        ? "data-pin-id"
+        : "data-pack-id";
     value = active.getAttribute(attr);
     const prevButtons = Array.from(list.querySelectorAll(`[${attr}]`)).filter(
       (btn) => (btn.closest(".sp-section")?.getAttribute("aria-label") ?? null) === sectionLabel,

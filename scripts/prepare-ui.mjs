@@ -40,6 +40,7 @@ const requiredFiles = [
   path.join("illustrations", "stage-dark.svg"),
   path.join("icons", "pin.svg"),
   path.join("icons", "pin-filled.svg"),
+  path.join("icons", "trash.svg"),
   path.join("brand", "thocci-app-icon.icns"),
   path.join("brand", "thocci-app-icon.ico"),
   path.join("brand", "thocci-app-icon.png"),

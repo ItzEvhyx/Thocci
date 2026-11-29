@@ -1757,6 +1757,49 @@ body[data-layer-backdrop="true"] .qa-shell {
   box-shadow: none;
 }
 
+.pack-card[data-has-delete="true"] .pack-pin {
+  width: 26px;
+  flex: 0 0 26px;
+  margin: 0 2px 0 0;
+}
+
+.pack-delete {
+  width: 26px;
+  height: 30px;
+  flex: 0 0 26px;
+  display: grid;
+  place-items: center;
+  margin: 0 4px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background-color 110ms ease, color 110ms ease;
+}
+
+.pack-delete:hover {
+  background: var(--danger-bg);
+  color: var(--danger-text);
+}
+
+.pack-delete:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.pack-delete .ui-icon {
+  width: 15px;
+  height: 15px;
+  color: currentColor;
+}
+
+.pack-delete:focus-visible {
+  outline-offset: -1px;
+  box-shadow: none;
+}
+
 .favourites-label {
   display: inline-flex;
   align-items: center;
@@ -2985,6 +3028,68 @@ body[data-layer-backdrop="true"] .qa-shell {
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
+}
+
+.btn-danger {
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 10px;
+  border: 1px solid var(--danger-border);
+  background: var(--danger-bg);
+  color: var(--danger-text);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: filter 110ms ease, opacity 110ms ease;
+}
+
+.btn-danger:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.btn-danger:disabled,
+.btn-secondary:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.modal-card--compact {
+  max-width: min(410px, 100%);
+}
+
+.modal-title--compact {
+  font-size: 18px;
+}
+
+.modal-body--compact {
+  padding: 16px 20px 18px;
+  gap: 10px;
+}
+
+.modal-footer--end {
+  justify-content: flex-end;
+}
+
+.delete-modal-copy {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text-primary);
+}
+
+.delete-modal-note {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-rim);
+  background: var(--bg-sidebar);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.delete-modal-note strong {
+  color: var(--text-primary);
 }
 
 /* Responsive layout for constrained window widths & shorter laptop screens */

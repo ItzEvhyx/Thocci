@@ -405,6 +405,44 @@ pub fn list_all_packs() -> Vec<PackCatalogEntry> {
     soundpack::list_all_packs()
 }
 
+/// Outcome of deleting a user-imported soundpack.
+#[derive(Debug, Clone, Serialize)]
+pub struct DeletedPackOutcome {
+    pub deleted: PackCatalogEntry,
+    pub switched_to_default: bool,
+}
+
+/// Delete a user-imported soundpack and fall back to the built-in default pack
+/// (`cherry-mx`) if the deleted pack was active or saved.
+pub fn delete_imported_pack(pack_id: &str) -> Result<DeletedPackOutcome> {
+    let trimmed = pack_id.trim();
+    let before = status();
+    let was_live_active = before.running && before.pack == trimmed;
+    let was_saved = before.saved_pack == trimmed || before.pack == trimmed;
+
+    let deleted = soundpack::delete_imported_pack(trimmed)?;
+
+    let mut switched_to_default = false;
+    if was_live_active {
+        if let Err(err) = set_pack(soundpack::DEFAULT_PACK_ID) {
+            log::warn!(
+                "Could not live-switch daemon off deleted pack '{}': {err}",
+                deleted.id
+            );
+            let _ = write_saved_pack(soundpack::DEFAULT_PACK_ID);
+        }
+        switched_to_default = true;
+    } else if was_saved {
+        let _ = write_saved_pack(soundpack::DEFAULT_PACK_ID);
+        switched_to_default = true;
+    }
+
+    Ok(DeletedPackOutcome {
+        deleted,
+        switched_to_default,
+    })
+}
+
 fn parse_owner_from_status_reply(reply: &str) -> Option<SessionOwner> {
     let rest = reply.strip_prefix("OK")?.trim();
     for token in rest.split_whitespace() {
@@ -605,5 +643,33 @@ mod tests {
         assert!(!is_unsupported_owner_pid_error(
             "error: permission denied opening /dev/input/event3"
         ));
+    }
+
+    #[test]
+    fn deleting_saved_imported_pack_falls_back_to_default_pack() {
+        let _guard = test_support::isolated_state();
+        paths::remove_if_exists(paths::pid_file());
+
+        let pack_dir = paths::soundpacks_dir().join("imported-client-delete");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+        std::fs::write(
+            pack_dir.join("config.json"),
+            r#"{"name":"Client Delete Pack","subtitle":"Imported WAV · 50 ms","config_version":"2","definition_method":"single","audio_file":"sound.wav","definitions":{"Generic":{"audio_file":"sound.wav","timing":[[0,50]]}}}"#,
+        )
+        .unwrap();
+        paths::write_saved_pack("imported-client-delete").unwrap();
+        assert_eq!(paths::read_saved_pack(), "imported-client-delete");
+
+        let outcome = delete_imported_pack("imported-client-delete").expect("delete succeeds");
+        assert_eq!(outcome.deleted.id, "imported-client-delete");
+        assert_eq!(outcome.deleted.display_name, "Client Delete Pack");
+        assert!(outcome.switched_to_default);
+        assert_eq!(paths::read_saved_pack(), soundpack::DEFAULT_PACK_ID);
+        assert!(!pack_dir.exists());
+
+        // Deleting a built-in pack fails without altering saved pack.
+        paths::write_saved_pack("creamy").unwrap();
+        assert!(delete_imported_pack("creamy").is_err());
+        assert_eq!(paths::read_saved_pack(), "creamy");
     }
 }

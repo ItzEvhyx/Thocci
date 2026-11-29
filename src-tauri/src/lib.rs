@@ -122,6 +122,15 @@ pub struct ImportResult {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct DeleteResult {
+    pub deleted: PackCatalogEntry,
+    pub switched_to_default: bool,
+    pub catalog: Vec<PackCatalogEntry>,
+    pub status: DaemonStatus,
+    pub prefs: UiPrefs,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct NavigatePayload {
     view: String,
 }
@@ -466,6 +475,52 @@ async fn import_wav_from_path(
     .map_err(|err| err.to_string())??;
 
     let _ = app.emit("thocci://catalog-changed", &result.catalog);
+    broadcast_status(&app, &result.status);
+    Ok(result)
+}
+
+#[tauri::command]
+async fn delete_imported_pack(
+    app: AppHandle<Wry>,
+    pack_id: String,
+) -> Result<DeleteResult, String> {
+    let state = app.state::<AppState>();
+    let lock = Arc::clone(&state.engine_lock);
+    let preview = Arc::clone(&state.preview);
+    let (result, prefs_changed) = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = client::delete_imported_pack(&pack_id).map_err(|err| err.to_string())?;
+        preview.invalidate_cache();
+
+        let (updated_prefs, prefs_changed) =
+            match prefs::set_pack_pinned(&outcome.deleted.id, false, soundpack::is_known_pack) {
+                Ok(pin_res) => (
+                    pin_res.prefs,
+                    matches!(pin_res.status, PinMutationStatus::Unpinned),
+                ),
+                Err(_) => (prefs::load_prefs(), false),
+            };
+
+        let catalog = client::list_all_packs();
+        let status = client::status();
+        Ok::<(DeleteResult, bool), String>((
+            DeleteResult {
+                deleted: outcome.deleted,
+                switched_to_default: outcome.switched_to_default,
+                catalog,
+                status,
+                prefs: updated_prefs,
+            },
+            prefs_changed,
+        ))
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+
+    let _ = app.emit("thocci://catalog-changed", &result.catalog);
+    if prefs_changed {
+        let _ = app.emit("thocci://prefs-changed", &result.prefs);
+    }
     broadcast_status(&app, &result.status);
     Ok(result)
 }
@@ -1104,6 +1159,7 @@ pub fn run() {
             set_stereo,
             import_wav_pack,
             pick_and_import_wav,
+            delete_imported_pack,
             play_preview,
             get_ui_prefs,
             save_ui_prefs,
