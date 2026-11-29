@@ -6,14 +6,14 @@
 </p>
 
 <p align="center">
-  <a href="https://trythocci.vercel.app/">Website &amp; live demo</a> ·
+  <a href="https://trythocci.app/">Website &amp; live demo</a> ·
   <a href="#desktop-app">Desktop app</a> ·
   <a href="#installation">Install</a> ·
   <a href="#permissions">Permissions</a> ·
   <a href="#terminal-guide">Terminal guide</a>
 </p>
 
-Soft linear taps, crisp clicks, or a classic typewriter. Pick from 41 built-in soundpacks or import a WAV of your own, or try the live sound demo on the [Thocci website](https://trythocci.vercel.app/). Your soundpack and volume stay in sync across the desktop app, tray, and terminal.
+Soft linear taps, crisp clicks, or a classic typewriter. Pick from 41 built-in soundpacks or import a WAV of your own, or try the live sound demo on the [Thocci website](https://trythocci.app/). Your soundpack and volume stay in sync across the desktop app, tray, and terminal.
 
 ## Desktop app
 
