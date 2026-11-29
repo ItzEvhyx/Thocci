@@ -8,10 +8,12 @@ import { api } from "../src/bridge.js";
 import { KeyHoldTracker } from "../src/keyboard.js";
 import {
   APP_RELEASE_NOTES,
+  DEVELOPER_CREDITS,
   filterCatalog,
   groupCatalogBySource,
   isPointerBlurControl,
   isTextEditableElement,
+  renderSetupGuideCreditsSection,
   renderSetupGuideReleaseSection,
 } from "../src/dashboard.js";
 import {
@@ -709,17 +711,17 @@ test("favourites, pin icons, silent onboarding, and flat warning feedback match 
 });
 
 test("setup guide displays current app version and Added/Changed/Removed changelog at the top", async () => {
-  assert.equal(APP_RELEASE_NOTES.version, "1.1.3");
-  assert.equal(APP_RELEASE_NOTES.previousVersion, "1.1.2");
+  assert.equal(APP_RELEASE_NOTES.version, "1.1.4");
+  assert.equal(APP_RELEASE_NOTES.previousVersion, "1.1.3");
   assert.ok(APP_RELEASE_NOTES.added.length > 0);
   assert.ok(APP_RELEASE_NOTES.changed.length > 0);
 
-  const sectionHtml = renderSetupGuideReleaseSection("1.1.3");
-  assert.match(sectionHtml, /class="guide-version-pill">v1\.1\.3</);
-  assert.match(sectionHtml, /Changes from v1\.1\.2/);
+  const sectionHtml = renderSetupGuideReleaseSection("1.1.4");
+  assert.match(sectionHtml, /class="guide-version-pill">v1\.1\.4</);
+  assert.match(sectionHtml, /Changes from v1\.1\.3/);
   assert.match(sectionHtml, /guide-change-tag--added">Added</);
   assert.match(sectionHtml, /guide-change-tag--changed">Changed</);
-  assert.match(sectionHtml, /Delete imported soundpacks/i);
+  assert.match(sectionHtml, /Developer credits/i);
 
   const dashboardSrc = fs.readFileSync(path.join(root, "ui", "src", "dashboard.js"), "utf8");
   const releaseIdx = dashboardSrc.indexOf("${renderSetupGuideReleaseSection(currentAppVersion)}");
@@ -733,7 +735,7 @@ test("setup guide displays current app version and Added/Changed/Removed changel
   globalThis.window = {};
   try {
     const platform = await api.getPlatformInfo();
-    assert.equal(platform.app_version, "1.1.3");
+    assert.equal(platform.app_version, "1.1.4");
   } finally {
     if (prevWindow === undefined) {
       delete globalThis.window;
@@ -741,6 +743,28 @@ test("setup guide displays current app version and Added/Changed/Removed changel
       globalThis.window = prevWindow;
     }
   }
+});
+
+test("setup guide renders developer credits at the bottom pointing to ItzEvhyx / Yhvhan Suba", () => {
+  assert.equal(DEVELOPER_CREDITS.handle, "ItzEvhyx");
+  assert.equal(DEVELOPER_CREDITS.name, "Yhvhan Suba");
+  assert.equal(DEVELOPER_CREDITS.email, "Subayhvhan@gmail.com");
+  assert.equal(DEVELOPER_CREDITS.githubUrl, "https://github.com/ItzEvhyx");
+
+  const creditsHtml = renderSetupGuideCreditsSection();
+  assert.match(creditsHtml, /class="guide-section guide-credits-section"/);
+  assert.match(creditsHtml, /<h3>Credits<\/h3>/);
+  assert.match(creditsHtml, /Yhvhan Suba/);
+  assert.match(creditsHtml, /href="https:\/\/github\.com\/ItzEvhyx"[^>]*>ItzEvhyx<\/a>/);
+  assert.match(creditsHtml, /href="mailto:Subayhvhan@gmail\.com"[^>]*>Subayhvhan@gmail\.com<\/a>/);
+
+  const dashboardSrc = fs.readFileSync(path.join(root, "ui", "src", "dashboard.js"), "utf8");
+  const recoveryIdx = dashboardSrc.indexOf("<h3>3. Recovery from common issues</h3>");
+  const creditsIdx = dashboardSrc.indexOf("${renderSetupGuideCreditsSection()}");
+  assert.ok(
+    recoveryIdx > 0 && creditsIdx > recoveryIdx,
+    "developer credits section must appear at the bottom of the Setup guide after Recovery from common issues",
+  );
 });
 
 test("imported soundpack delete button is scoped to imported packs and deletion cleans up catalog, pins, and active pack", async () => {

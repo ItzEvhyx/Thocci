@@ -24,19 +24,26 @@ import { mountMascotStage } from "./stage.js";
 import { mountTypingGame } from "./typing-game.js";
 
 export const APP_RELEASE_NOTES = {
-  version: "1.1.3",
-  previousVersion: "1.1.2",
+  version: "1.1.4",
+  previousVersion: "1.1.3",
   added: [
-    "Delete imported soundpacks directly from the Imported WAVs section in the Soundpacks sidebar with a confirmation prompt.",
+    "Developer credits section at the bottom of the Setup guide with direct GitHub and email links.",
   ],
   changed: [
-    "Deleting an active or pinned imported soundpack automatically switches playback back to Cherry MX Black and removes it from Favourites and Quick Actions.",
+    "External links in the Setup guide now open directly in your default browser or email client.",
   ],
   removed: [],
 };
 
+export const DEVELOPER_CREDITS = {
+  handle: "ItzEvhyx",
+  name: "Yhvhan Suba",
+  email: "Subayhvhan@gmail.com",
+  githubUrl: "https://github.com/ItzEvhyx",
+};
+
 export function renderSetupGuideReleaseSection(appVersion, releaseNotes = APP_RELEASE_NOTES) {
-  const currentVersion = String(appVersion || releaseNotes.version || "1.1.3").replace(/^v/i, "");
+  const currentVersion = String(appVersion || releaseNotes.version || "1.1.4").replace(/^v/i, "");
   const prevVersion = String(releaseNotes.previousVersion || "").replace(/^v/i, "");
   const groups = [
     { key: "added", label: "Added", items: releaseNotes.added || [] },
@@ -66,6 +73,25 @@ export function renderSetupGuideReleaseSection(appVersion, releaseNotes = APP_RE
             `,
           )
           .join("")}
+      </div>
+    </section>
+  `;
+}
+
+export function renderSetupGuideCreditsSection(credits = DEVELOPER_CREDITS) {
+  return `
+    <section class="guide-section guide-credits-section" aria-label="Developer credits">
+      <h3>Credits</h3>
+      <p>Created and developed by <strong>${escapeHtml(credits.name)}</strong>.</p>
+      <div class="guide-credits-grid">
+        <div class="guide-diag-item">
+          <span class="guide-diag-label">GitHub</span>
+          <a class="guide-diag-value guide-credit-link" href="${escapeHtml(credits.githubUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(credits.handle)}</a>
+        </div>
+        <div class="guide-diag-item">
+          <span class="guide-diag-label">Email</span>
+          <a class="guide-diag-value guide-credit-link" href="mailto:${escapeHtml(credits.email)}">${escapeHtml(credits.email)}</a>
+        </div>
       </div>
     </section>
   `;
@@ -2019,6 +2045,8 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
               <li><strong>Audio device switched:</strong> Thocci automatically detects output device changes within two seconds.</li>
             </ul>
           </section>
+
+          ${renderSetupGuideCreditsSection()}
         </div>
         <footer class="modal-footer">
           <button id="guideQuitBtn" type="button" class="btn-danger-ghost">Quit Thocci</button>
@@ -2096,6 +2124,17 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
       void api.quitApp().catch(() => {});
     });
 
+    setupGuideModal.querySelectorAll(".guide-credit-link").forEach((link) => {
+      link.addEventListener("click", (ev) => {
+        const href = link.getAttribute("href");
+        if (!href || !isTauriRuntime()) return;
+        ev.preventDefault();
+        void api.openExternalUrl(href).catch((err) => {
+          setBanner("error", `Could not open link: ${String(err)}`);
+        });
+      });
+    });
+
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (animate && !reducedMotion) {
       void setupGuideModal.offsetWidth;
@@ -2103,7 +2142,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
       modalAnimTimer = setTimeout(() => {
         setupGuideModal.classList.remove("is-entering");
         modalAnimTimer = null;
-      }, 460);
+      }, 520);
     }
 
     if (focusClose) {

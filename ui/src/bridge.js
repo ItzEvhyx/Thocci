@@ -163,7 +163,7 @@ async function call(cmd, args = {}) {
       return Math.max(320, Math.min(600, Math.round(Number(args.height) || 320)));
     case "get_platform_info":
       return {
-        app_version: "1.1.3",
+        app_version: "1.1.4",
         os: "linux",
         arch: "x86_64",
         session_type: "browser-preview",
@@ -242,11 +242,12 @@ async function call(cmd, args = {}) {
     case "check_for_update":
       return {
         available: false,
-        currentVersion: "1.1.3",
+        currentVersion: "1.1.4",
         version: null,
         notes: null,
       };
     case "install_update":
+    case "open_external_url":
       return null;
     default:
       return null;
@@ -283,6 +284,7 @@ export const api = {
   hideQuickActions: () => call("hide_quick_actions"),
   checkForUpdate: () => call("check_for_update"),
   installUpdate: () => call("install_update"),
+  openExternalUrl: (url) => call("open_external_url", { url }),
   quitApp: () => call("quit_app"),
 };
 
