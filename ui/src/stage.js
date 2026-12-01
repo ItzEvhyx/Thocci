@@ -873,6 +873,7 @@ export async function mountMascotStage(
   let sleepTimerId = 0;
   let previousFrame = 0;
   let destroyed = false;
+  let paused = false;
   let renderedSpeechSeq = 0;
   let bubbleHalf = 0;
   let bubbleHeight = 0;
@@ -1033,7 +1034,7 @@ export async function mountMascotStage(
   function frame(stamp) {
     rafId = 0;
     const snap = controller.getState();
-    if (destroyed || !snap.animated || snap.suspended || document.hidden) {
+    if (destroyed || paused || !snap.animated || snap.suspended || document.hidden) {
       svg.style.transform = "";
       previousFrame = 0;
       return;
@@ -1083,7 +1084,7 @@ export async function mountMascotStage(
 
   function startLoop() {
     const snap = controller.getState();
-    if (destroyed || rafId || !snap.animated || snap.suspended || document.hidden) return;
+    if (destroyed || paused || rafId || !snap.animated || snap.suspended || document.hidden) return;
     if (sleepTimerId) {
       clearTimeout(sleepTimerId);
       sleepTimerId = 0;
@@ -1154,6 +1155,17 @@ export async function mountMascotStage(
     container.setAttribute("data-theme", currentTheme);
   }
 
+  function setPaused(nextPaused) {
+    const next = Boolean(nextPaused);
+    if (next === paused) return;
+    paused = next;
+    if (paused) {
+      stopLoop();
+    } else {
+      startLoop();
+    }
+  }
+
   function onVisibilityChange() {
     if (document.hidden) {
       stopLoop();
@@ -1188,6 +1200,7 @@ export async function mountMascotStage(
     reactToKeystroke,
     setAnimated,
     setSuspended,
+    setPaused,
     setTheme,
     getState: () => controller.getState(),
     destroy() {

@@ -32,6 +32,8 @@ use gtk::prelude::{GtkWindowExt, WidgetExt};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, WebviewWindow, Wry};
 use wayland_backend::sys::client::{Backend, ObjectId};
+use wayland_client::protocol::wl_compositor::{self, WlCompositor};
+use wayland_client::protocol::wl_region::{self, WlRegion};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
@@ -114,6 +116,8 @@ struct SurfaceSpec {
     screen_height: i32,
     /// Temporarily expands `FloatingPanel` input mask to full screen during active drag/resize.
     input_fullscreen: bool,
+    /// True while a native modal file dialog is open (panel demoted with empty input region).
+    modal_dialog_open: bool,
     /// Only used for `BarPopup`: top bar height punched out of the input region.
     top_bar_hole_height: i32,
     /// Only used for `BarPopup`: bottom bar height punched out of the input region.
@@ -136,6 +140,7 @@ struct ActiveSurface {
 }
 
 struct LayerDispatchState {
+    compositor: Option<WlCompositor>,
     layer_shell: Option<ZwlrLayerShellV1>,
     pending_configures: HashMap<String, (u32, u32)>,
     closed_labels: Vec<String>,
@@ -156,11 +161,39 @@ impl Dispatch<WlRegistry, ()> for LayerDispatchState {
             version,
         } = event
         {
-            if interface == ZwlrLayerShellV1::interface().name && state.layer_shell.is_none() {
+            if interface == WlCompositor::interface().name && state.compositor.is_none() {
+                let bound = registry.bind::<WlCompositor, _, _>(name, version.min(4), qh, ());
+                state.compositor = Some(bound);
+            } else if interface == ZwlrLayerShellV1::interface().name && state.layer_shell.is_none()
+            {
                 let bound = registry.bind::<ZwlrLayerShellV1, _, _>(name, version.min(4), qh, ());
                 state.layer_shell = Some(bound);
             }
         }
+    }
+}
+
+impl Dispatch<WlCompositor, ()> for LayerDispatchState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlCompositor,
+        _event: wl_compositor::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WlRegion, ()> for LayerDispatchState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WlRegion,
+        _event: wl_region::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
     }
 }
 
@@ -253,6 +286,7 @@ fn ensure_runtime(app: &AppHandle<Wry>, display: &gdk::Display) -> bool {
         let _registry = wl_display_proxy.get_registry(&qh, ());
 
         let mut state = LayerDispatchState {
+            compositor: None,
             layer_shell: None,
             pending_configures: HashMap::new(),
             closed_labels: Vec::new(),
@@ -274,7 +308,6 @@ fn ensure_runtime(app: &AppHandle<Wry>, display: &gdk::Display) -> bool {
             app_handle: Some(app.clone()),
             pump_installed: false,
         });
-        install_event_pump();
         true
     })
 }
@@ -283,7 +316,7 @@ fn install_event_pump() {
     let should_install = LAYER_RUNTIME.with(|cell| {
         let mut borrow = cell.borrow_mut();
         if let Some(rt) = borrow.as_mut() {
-            if !rt.pump_installed {
+            if !rt.pump_installed && !rt.active.is_empty() {
                 rt.pump_installed = true;
                 return true;
             }
@@ -294,24 +327,34 @@ fn install_event_pump() {
         return;
     }
 
-    // Low-frequency fallback pump for compositor-initiated Close/Configure events
-    // (explicit show/resize paths roundtrip and flush immediately on demand).
+    // On-demand fallback pump for compositor-initiated Close/Configure events.
+    // Stops automatically (zero idle wake-ups) whenever no layer surface is active.
     glib::timeout_add_local(Duration::from_millis(250), || {
-        let to_hide = LAYER_RUNTIME.with(|cell| {
+        let (to_hide, keep_running) = LAYER_RUNTIME.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let Some(rt) = borrow.as_mut() else {
-                return Vec::new();
+                return (Vec::new(), false);
             };
             if rt.active.is_empty() {
-                return Vec::new();
+                rt.pump_installed = false;
+                return (Vec::new(), false);
             }
             let _ = rt.event_queue.dispatch_pending(&mut rt.state);
-            process_pending_events(rt)
+            let to_hide = process_pending_events(rt);
+            let still_active = !rt.active.is_empty();
+            if !still_active {
+                rt.pump_installed = false;
+            }
+            (to_hide, still_active)
         });
         for gtk_win in to_hide {
             gtk_win.hide();
         }
-        glib::ControlFlow::Continue
+        if keep_running {
+            glib::ControlFlow::Continue
+        } else {
+            glib::ControlFlow::Break
+        }
     });
 }
 
@@ -342,15 +385,6 @@ fn process_pending_events(rt: &mut LayerShellRuntime) -> Vec<gtk::ApplicationWin
                     }
                     match spec.kind {
                         LayerKind::FloatingPanel => {
-                            if spec.input_fullscreen {
-                                apply_fullscreen_input_mask(
-                                    gtk_win,
-                                    spec.screen_width,
-                                    spec.screen_height,
-                                );
-                            } else {
-                                apply_panel_input_mask(gtk_win, spec.rect);
-                            }
                             if let Some(app) = rt.app_handle.as_ref() {
                                 let _ = app.emit_to(
                                     &label,
@@ -368,13 +402,6 @@ fn process_pending_events(rt: &mut LayerShellRuntime) -> Vec<gtk::ApplicationWin
                             }
                         }
                         LayerKind::BarPopup => {
-                            apply_bar_popup_input_mask(
-                                gtk_win,
-                                target_w as i32,
-                                target_h as i32,
-                                spec.top_bar_hole_height,
-                                spec.bottom_bar_hole_height,
-                            );
                             if let Some(app) = rt.app_handle.as_ref() {
                                 let _ = app.emit_to(
                                     "quick-actions",
@@ -394,7 +421,7 @@ fn process_pending_events(rt: &mut LayerShellRuntime) -> Vec<gtk::ApplicationWin
                     }
                 }
             }
-            active.wl_surface.commit();
+            sync_input_mask_for(rt, &label);
         }
     }
     let mut to_hide = Vec::new();
@@ -437,6 +464,11 @@ fn attach_layer_surface_for(label: &str) {
         let Some(layer_shell) = rt.state.layer_shell.clone() else {
             return;
         };
+
+        // Reset any stale drag/resize fullscreen flag before attaching a fresh surface.
+        if let Some(spec_mut) = rt.specs.get_mut(label) {
+            spec_mut.input_fullscreen = false;
+        }
 
         // Tear down any previous role before attaching a new one.
         if let Some(prev) = rt.active.remove(label) {
@@ -502,6 +534,23 @@ fn attach_layer_surface_for(label: &str) {
 
         let _ = rt.event_queue.roundtrip(&mut rt.state);
         let _ = process_pending_events(rt);
+        sync_input_mask_for(rt, label);
+    });
+    install_event_pump();
+
+    // Re-apply once GTK/WebKit finishes its queued size-allocate & first frame
+    // commit so the compositor never keeps a stale fullscreen input region.
+    let deferred_label = label.to_owned();
+    glib::idle_add_local_once(move || {
+        LAYER_RUNTIME.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(rt) = guard.as_mut() {
+                    if rt.active.contains_key(&deferred_label) {
+                        sync_input_mask_for(rt, &deferred_label);
+                    }
+                }
+            }
+        });
     });
 }
 
@@ -515,6 +564,32 @@ fn detach_layer_surface_for(label: &str) {
             active.layer_surface.destroy();
             let _ = rt.conn.flush();
         }
+    });
+}
+
+/// Returns `true` if `label` currently has an active, mapped Wayland layer surface.
+pub fn is_window_active(label: &str) -> bool {
+    LAYER_RUNTIME.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(|rt| rt.active.contains_key(label))
+    })
+}
+
+/// Detach any active layer surface and drop all GTK/Wayland references for `label`
+/// prior to destroying its WebView window (so the WebKitWebProcess exits cleanly).
+pub fn unregister_window(label: &str) {
+    LAYER_RUNTIME.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let Some(rt) = borrow.as_mut() else {
+            return;
+        };
+        if let Some(active) = rt.active.remove(label) {
+            active.layer_surface.destroy();
+            let _ = rt.conn.flush();
+        }
+        rt.windows.remove(label);
+        rt.specs.remove(label);
     });
 }
 
@@ -532,55 +607,75 @@ pub fn hide_window(label: &str) {
     }
 }
 
-fn apply_panel_input_mask(gtk_win: &gtk::ApplicationWindow, rect: PanelRect) {
-    let Some(gdk_win) = gtk_win.window() else {
-        return;
-    };
-    if rect.width <= 0 || rect.height <= 0 {
-        return;
+fn compute_input_rects(spec: &SurfaceSpec) -> Vec<(i32, i32, i32, i32)> {
+    match spec.kind {
+        LayerKind::FloatingPanel => {
+            if spec.modal_dialog_open {
+                Vec::new()
+            } else if spec.input_fullscreen {
+                if spec.screen_width > 0 && spec.screen_height > 0 {
+                    vec![(0, 0, spec.screen_width, spec.screen_height)]
+                } else {
+                    Vec::new()
+                }
+            } else if spec.rect.width > 0 && spec.rect.height > 0 {
+                vec![(spec.rect.x, spec.rect.y, spec.rect.width, spec.rect.height)]
+            } else {
+                Vec::new()
+            }
+        }
+        LayerKind::BarPopup => {
+            if spec.screen_width <= 0 || spec.screen_height <= 0 {
+                return Vec::new();
+            }
+            let top = spec.top_bar_hole_height.clamp(0, spec.screen_height);
+            let bottom = spec
+                .bottom_bar_hole_height
+                .clamp(0, spec.screen_height - top);
+            let h = spec.screen_height - top - bottom;
+            if h > 0 {
+                vec![(0, top, spec.screen_width, h)]
+            } else {
+                Vec::new()
+            }
+        }
     }
-    let region =
-        Region::create_rectangle(&RectangleInt::new(rect.x, rect.y, rect.width, rect.height));
-    gdk_win.input_shape_combine_region(&region, 0, 0);
 }
 
-fn apply_fullscreen_input_mask(gtk_win: &gtk::ApplicationWindow, screen_w: i32, screen_h: i32) {
-    let Some(gdk_win) = gtk_win.window() else {
+/// Apply the exact input region for `label` to GTK widget, GDK window, AND the
+/// underlying Wayland `wl_surface` directly so clicks outside the floating panel
+/// always pass straight through to windows behind Thocci (even after GTK resizes).
+fn sync_input_mask_for(rt: &LayerShellRuntime, label: &str) {
+    let Some(spec) = rt.specs.get(label) else {
         return;
     };
-    if screen_w <= 0 || screen_h <= 0 {
-        return;
-    }
-    let region = Region::create_rectangle(&RectangleInt::new(0, 0, screen_w, screen_h));
-    gdk_win.input_shape_combine_region(&region, 0, 0);
-}
+    let rects = compute_input_rects(spec);
 
-fn apply_bar_popup_input_mask(
-    gtk_win: &gtk::ApplicationWindow,
-    screen_w: i32,
-    screen_h: i32,
-    top_bar_h: i32,
-    bottom_bar_h: i32,
-) {
-    let Some(gdk_win) = gtk_win.window() else {
-        return;
-    };
-    if screen_w <= 0 || screen_h <= 0 {
-        return;
+    let cairo_region = Region::create();
+    for &(x, y, w, h) in &rects {
+        let _ = cairo_region.union_rectangle(&RectangleInt::new(x, y, w, h));
     }
-    let region = Region::create_rectangle(&RectangleInt::new(0, 0, screen_w, screen_h));
-    if top_bar_h > 0 && top_bar_h < screen_h {
-        let _ = region.subtract_rectangle(&RectangleInt::new(0, 0, screen_w, top_bar_h));
+
+    if let Some(gtk_win) = rt.windows.get(label) {
+        gtk_win.input_shape_combine_region(Some(&cairo_region));
+        if let Some(gdk_win) = gtk_win.window() {
+            gdk_win.input_shape_combine_region(&cairo_region, 0, 0);
+        }
     }
-    if bottom_bar_h > 0 && bottom_bar_h < screen_h {
-        let _ = region.subtract_rectangle(&RectangleInt::new(
-            0,
-            (screen_h - bottom_bar_h).max(0),
-            screen_w,
-            bottom_bar_h,
-        ));
+
+    if let Some(active) = rt.active.get(label) {
+        if let Some(compositor) = rt.state.compositor.as_ref() {
+            let qh = rt.event_queue.handle();
+            let wl_region = compositor.create_region(&qh, ());
+            for &(x, y, w, h) in &rects {
+                wl_region.add(x, y, w, h);
+            }
+            active.wl_surface.set_input_region(Some(&wl_region));
+            wl_region.destroy();
+        }
+        active.wl_surface.commit();
+        let _ = rt.conn.flush();
     }
-    gdk_win.input_shape_combine_region(&region, 0, 0);
 }
 
 /// Attach Wayland layer-shell management to a hidden Tauri window before its
@@ -623,6 +718,7 @@ pub fn setup_window(
                     screen_width: mon_w,
                     screen_height: mon_h,
                     input_fullscreen: false,
+                    modal_dialog_open: false,
                     top_bar_hole_height: 0,
                     bottom_bar_hole_height: 0,
                     popup_card_pos: (initial_rect.x, initial_rect.y),
@@ -632,6 +728,7 @@ pub fn setup_window(
                 },
             );
             rt.windows.insert(label.clone(), gtk_win.clone());
+            sync_input_mask_for(rt, &label);
         }
     });
 
@@ -644,6 +741,50 @@ pub fn setup_window(
         attach_layer_surface_for(&map_label);
     });
 
+    // Re-apply the panel input mask whenever GTK finishes an async size-allocate
+    // (e.g. after the initial fullscreen `resize(mon_w, mon_h)`), preventing GTK
+    // from resetting the Wayland input region back to the full screen.
+    let alloc_label = label.clone();
+    gtk_win.connect_size_allocate(move |_, _| {
+        LAYER_RUNTIME.with(|cell| {
+            if let Ok(guard) = cell.try_borrow() {
+                if let Some(rt) = guard.as_ref() {
+                    if rt.active.contains_key(&alloc_label) {
+                        sync_input_mask_for(rt, &alloc_label);
+                    }
+                }
+            }
+        });
+    });
+
+    // Safety net: if the floating panel loses focus while an active drag/resize
+    // had expanded the input mask to fullscreen, restore the tight card mask
+    // immediately so clicks to background windows are never blocked.
+    let blur_label = label.clone();
+    gtk_win.connect_focus_out_event(move |_, _| {
+        LAYER_RUNTIME.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(rt) = guard.as_mut() {
+                    let was_fullscreen = rt
+                        .specs
+                        .get_mut(&blur_label)
+                        .is_some_and(|spec| {
+                            if spec.kind == LayerKind::FloatingPanel && spec.input_fullscreen {
+                                spec.input_fullscreen = false;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    if was_fullscreen {
+                        sync_input_mask_for(rt, &blur_label);
+                    }
+                }
+            }
+        });
+        glib::Propagation::Proceed
+    });
+
     // Clear stale tracking if GTK unmaps externally without going through `hide_window`.
     let unmap_label = label;
     gtk_win.connect_unmap(move |_| {
@@ -651,6 +792,10 @@ pub fn setup_window(
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 if let Some(rt) = guard.as_mut() {
                     let _ = rt.active.remove(&unmap_label);
+                    if let Some(spec) = rt.specs.get_mut(&unmap_label) {
+                        spec.input_fullscreen = false;
+                        spec.modal_dialog_open = false;
+                    }
                 }
             }
         });
@@ -684,13 +829,7 @@ pub fn set_panel_rect(label: &str, rect: PanelRect, emit_to_webview: bool) {
                 });
             }
         }
-        if let Some(gtk_win) = rt.windows.get(label) {
-            apply_panel_input_mask(gtk_win, rect);
-        }
-        if let Some(active) = rt.active.get(label) {
-            active.wl_surface.commit();
-            let _ = rt.conn.flush();
-        }
+        sync_input_mask_for(rt, label);
         if let (Some(app), Some(placement)) = (rt.app_handle.as_ref(), placement_to_emit) {
             let _ = app.emit_to(label, "thocci://overlay-placement", &placement);
         }
@@ -706,24 +845,14 @@ pub fn set_panel_modal_dialog_open(label: &str, open: bool) {
         let Some(rt) = borrow.as_mut() else {
             return;
         };
-        let rect = match rt.specs.get_mut(label) {
+        match rt.specs.get_mut(label) {
             Some(spec) => {
+                spec.modal_dialog_open = open;
                 if !open {
                     spec.input_fullscreen = false;
                 }
-                spec.rect
             }
             None => return,
-        };
-        if let Some(gtk_win) = rt.windows.get(label) {
-            if open {
-                if let Some(gdk_win) = gtk_win.window() {
-                    let empty = Region::create();
-                    gdk_win.input_shape_combine_region(&empty, 0, 0);
-                }
-            } else {
-                apply_panel_input_mask(gtk_win, rect);
-            }
         }
         if let Some(active) = rt.active.get(label) {
             if open {
@@ -737,9 +866,8 @@ pub fn set_panel_modal_dialog_open(label: &str, open: bool) {
                     .layer_surface
                     .set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
             }
-            active.wl_surface.commit();
-            let _ = rt.conn.flush();
         }
+        sync_input_mask_for(rt, label);
     });
 }
 
@@ -751,24 +879,11 @@ pub fn set_panel_input_fullscreen(label: &str, fullscreen: bool) {
         let Some(rt) = borrow.as_mut() else {
             return;
         };
-        let (rect, sw, sh) = match rt.specs.get_mut(label) {
-            Some(spec) => {
-                spec.input_fullscreen = fullscreen;
-                (spec.rect, spec.screen_width, spec.screen_height)
-            }
-            None => return,
+        let Some(spec) = rt.specs.get_mut(label) else {
+            return;
         };
-        if let Some(gtk_win) = rt.windows.get(label) {
-            if fullscreen {
-                apply_fullscreen_input_mask(gtk_win, sw, sh);
-            } else {
-                apply_panel_input_mask(gtk_win, rect);
-            }
-        }
-        if let Some(active) = rt.active.get(label) {
-            active.wl_surface.commit();
-            let _ = rt.conn.flush();
-        }
+        spec.input_fullscreen = fullscreen;
+        sync_input_mask_for(rt, label);
     });
 }
 
@@ -837,15 +952,7 @@ pub fn prepare_bar_popup(label: &str, card_w: i32, card_h: i32) -> QuickActionsP
                 height: layout.mon_h,
             };
         }
-        if let Some(gtk_win) = rt.windows.get(label) {
-            apply_bar_popup_input_mask(
-                gtk_win,
-                layout.mon_w,
-                layout.mon_h,
-                layout.top_inset,
-                layout.bottom_inset,
-            );
-        }
+        sync_input_mask_for(rt, label);
     });
 
     placement
@@ -891,19 +998,7 @@ pub fn resize_bar_popup(
             max_height: max_h,
             animate: false,
         };
-        if let Some(gtk_win) = rt.windows.get(label) {
-            apply_bar_popup_input_mask(
-                gtk_win,
-                spec.screen_width,
-                spec.screen_height,
-                spec.top_bar_hole_height,
-                spec.bottom_bar_hole_height,
-            );
-        }
-        if let Some(active) = rt.active.get(label) {
-            active.wl_surface.commit();
-            let _ = rt.conn.flush();
-        }
+        sync_input_mask_for(rt, label);
         Some((placement, clamped_h))
     })
 }

@@ -86,7 +86,7 @@ export function computeQuickActionsGaze(dx, dy) {
   return { eyeX, eyeY, bodyX, bodyY, bodyTilt, eyeSquashX };
 }
 
-export async function mountQuickActions(root) {
+export async function mountQuickActions(root, { bootstrap = null } = {}) {
   document.title = "Thocci Quick Actions";
   document.body.className = "mode-quick-actions";
   document.documentElement.setAttribute("data-theme", "light");
@@ -716,45 +716,49 @@ export async function mountQuickActions(root) {
   document.addEventListener("mouseleave", handlePointerLeave);
   reducedMotionQuery.addEventListener("change", () => resetEyes(true));
 
-  const unlistenPlacement = await listenEvent("thocci://quick-actions-placement", (placement) => {
-    applyPlacement(placement);
-  });
-
-  const unlistenState = await listenEvent("thocci://state-changed", (st) => {
-    if (st) renderStatus(st);
-  });
-
-  const unlistenPrefs = await listenEvent("thocci://prefs-changed", (nextPrefs) => {
-    if (nextPrefs) {
-      prefs = {
-        ...prefs,
-        ...nextPrefs,
-        pinned_packs: Array.isArray(nextPrefs.pinned_packs) ? [...nextPrefs.pinned_packs] : [],
-      };
-      renderPinned();
-    }
-  });
-
-  const unlistenCatalog = await listenEvent("thocci://catalog-changed", (nextCatalog) => {
-    if (Array.isArray(nextCatalog)) {
-      catalog = nextCatalog;
-      renderPinned();
-    }
-  });
-
-  const unlistenShown = await listenEvent("thocci://quick-actions-shown", () => {
-    closingPopup = false;
-    trackingActive = true;
-    resetEyes(true);
-    void api.getQuickActionsPlacement().then((p) => applyPlacement(p)).catch(() => {});
-    void reconcileAll();
-  });
-
-  const unlistenHidden = await listenEvent("thocci://quick-actions-hidden", () => {
-    closingPopup = false;
-    trackingActive = false;
-    resetEyes(true);
-  });
+  const [
+    unlistenPlacement,
+    unlistenState,
+    unlistenPrefs,
+    unlistenCatalog,
+    unlistenShown,
+    unlistenHidden,
+  ] = await Promise.all([
+    listenEvent("thocci://quick-actions-placement", (placement) => {
+      applyPlacement(placement);
+    }),
+    listenEvent("thocci://state-changed", (st) => {
+      if (st) renderStatus(st);
+    }),
+    listenEvent("thocci://prefs-changed", (nextPrefs) => {
+      if (nextPrefs) {
+        prefs = {
+          ...prefs,
+          ...nextPrefs,
+          pinned_packs: Array.isArray(nextPrefs.pinned_packs) ? [...nextPrefs.pinned_packs] : [],
+        };
+        renderPinned();
+      }
+    }),
+    listenEvent("thocci://catalog-changed", (nextCatalog) => {
+      if (Array.isArray(nextCatalog)) {
+        catalog = nextCatalog;
+        renderPinned();
+      }
+    }),
+    listenEvent("thocci://quick-actions-shown", () => {
+      closingPopup = false;
+      trackingActive = true;
+      resetEyes(true);
+      void api.getQuickActionsPlacement().then((p) => applyPlacement(p)).catch(() => {});
+      void reconcileAll();
+    }),
+    listenEvent("thocci://quick-actions-hidden", () => {
+      closingPopup = false;
+      trackingActive = false;
+      resetEyes(true);
+    }),
+  ]);
 
   window.addEventListener("focus", () => {
     trackingActive = true;
@@ -770,9 +774,28 @@ export async function mountQuickActions(root) {
     }
   });
 
-  const initialPlacement = await api.getQuickActionsPlacement().catch(() => null);
-  applyPlacement(initialPlacement);
-  await reconcileAll();
+  if (bootstrap) {
+    applyPlacement(bootstrap.quick_actions_placement ?? null);
+    if (Array.isArray(bootstrap.catalog)) catalog = bootstrap.catalog;
+    if (bootstrap.prefs) {
+      prefs = {
+        ...prefs,
+        ...bootstrap.prefs,
+        pinned_packs: Array.isArray(bootstrap.prefs.pinned_packs)
+          ? [...bootstrap.prefs.pinned_packs]
+          : [],
+      };
+    }
+    if (bootstrap.status) {
+      renderStatus(bootstrap.status);
+    } else {
+      renderPinned();
+    }
+  } else {
+    const initialPlacement = await api.getQuickActionsPlacement().catch(() => null);
+    applyPlacement(initialPlacement);
+    await reconcileAll();
+  }
 
   return {
     destroy() {

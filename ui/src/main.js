@@ -15,17 +15,22 @@ async function boot() {
   const root = document.getElementById("app");
   if (!root) return;
 
-  await preloadUiIcons();
-
   const params = new URLSearchParams(window.location.search);
   const view = params.get("view");
 
+  // Single batched IPC call for prefs, daemon status, catalog, and overlay placement
+  // (SVG icons/mascot layers are pre-inlined at build time, so preloadUiIcons is instant).
+  const [, bootstrap] = await Promise.all([
+    preloadUiIcons(),
+    api.getBootstrapState(view).catch(() => null),
+  ]);
+
   if (view === "quick-actions") {
-    await mountQuickActions(root);
+    await mountQuickActions(root, { bootstrap });
     return;
   }
 
-  const prefs = await api.getUiPrefs();
+  const prefs = bootstrap?.prefs ?? (await api.getUiPrefs());
   if (
     view === "onboarding" ||
     (!prefs.onboarding_completed && view !== "dashboard" && view !== "soundpacks")
@@ -41,6 +46,7 @@ async function boot() {
   await mountDashboard(root, {
     initialPrefs: prefs,
     initialRoute: view === "soundpacks" ? "soundpacks" : null,
+    bootstrap,
   });
 }
 

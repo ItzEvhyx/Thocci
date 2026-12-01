@@ -483,6 +483,7 @@ export async function mountSidebarTrinket(container, { initialAnimated = true } 
   let rafId = 0;
   let blinkTimer = 0;
   let destroyed = false;
+  let paused = false;
 
   function clearBlink() {
     if (blinkTimer) {
@@ -539,13 +540,13 @@ export async function mountSidebarTrinket(container, { initialAnimated = true } 
   function scheduleBlink() {
     clearBlink();
     const snap = controller.getState();
-    if (destroyed || !snap.animated || snap.suspended || snap.reduced || snap.hopping || document.hidden) {
+    if (destroyed || paused || !snap.animated || snap.suspended || snap.reduced || snap.hopping || document.hidden) {
       return;
     }
     blinkTimer = setTimeout(() => {
       blinkTimer = 0;
       const cur = controller.getState();
-      if (destroyed || !cur.animated || cur.suspended || cur.reduced || cur.hopping || document.hidden) {
+      if (destroyed || paused || !cur.animated || cur.suspended || cur.reduced || cur.hopping || document.hidden) {
         return;
       }
       face.dataset.expression = "blink";
@@ -563,7 +564,7 @@ export async function mountSidebarTrinket(container, { initialAnimated = true } 
 
   function tick(now) {
     rafId = 0;
-    if (destroyed || document.hidden) {
+    if (destroyed || paused || document.hidden) {
       return;
     }
     const snap = controller.getState();
@@ -583,7 +584,7 @@ export async function mountSidebarTrinket(container, { initialAnimated = true } 
   }
 
   function ensureLoopRunning() {
-    if (destroyed || rafId || document.hidden) return;
+    if (destroyed || paused || rafId || document.hidden) return;
     rafId = requestAnimationFrame(tick);
   }
 
@@ -621,6 +622,22 @@ export async function mountSidebarTrinket(container, { initialAnimated = true } 
     }
   }
 
+  function setPaused(nextPaused) {
+    const next = Boolean(nextPaused);
+    if (next === paused) return;
+    paused = next;
+    if (paused) {
+      stopLoop();
+    } else {
+      const snap = controller.getState();
+      if (snap.hopping) {
+        ensureLoopRunning();
+      } else {
+        scheduleBlink();
+      }
+    }
+  }
+
   function onVisibilityChange() {
     if (document.hidden) {
       stopLoop();
@@ -654,6 +671,7 @@ export async function mountSidebarTrinket(container, { initialAnimated = true } 
     reactToKeystroke,
     setAnimated,
     setSuspended,
+    setPaused,
     getState: () => controller.getState(),
     destroy() {
       if (destroyed) return;

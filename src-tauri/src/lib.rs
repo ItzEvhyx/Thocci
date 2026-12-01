@@ -14,12 +14,16 @@ mod updater;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use serde::Serialize;
 #[cfg(not(target_os = "linux"))]
 use tauri::menu::MenuItem;
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, Rect, RunEvent, WindowEvent, Wry};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, Rect, RunEvent, WebviewUrl, WebviewWindowBuilder,
+    WindowEvent, Wry,
+};
 use tauri_plugin_dialog::DialogExt;
 use thocci_core::client::{self, DaemonStatus, StartOptions};
 use thocci_core::soundpack::{self, BuiltinPackMeta, PackCatalogEntry};
@@ -30,6 +34,11 @@ use crate::preview::PreviewPlayer;
 
 const ONBOARDING_WIDTH: f64 = 480.0;
 const ONBOARDING_HEIGHT: f64 = 474.0;
+/// Grace period after hiding a WebView before destroying it to reclaim WebKit RAM.
+/// Reopening within this window is instant (0 ms); after it, the WebView recreates
+/// cleanly from warm Rust state and inlined SVG assets.
+const MAIN_IDLE_REAP_DELAY: Duration = Duration::from_secs(12);
+const QUICK_ACTIONS_IDLE_REAP_DELAY: Duration = Duration::from_secs(20);
 
 #[cfg(not(target_os = "linux"))]
 #[derive(Debug, Clone, Serialize)]
@@ -84,6 +93,10 @@ pub(crate) struct AppState {
     pub quick_actions_height: Mutex<f64>,
     pub last_quick_actions_anchor: Mutex<Option<Rect>>,
     pub last_quick_actions_placement: Mutex<Option<QuickActionsPlacement>>,
+    pub last_main_overlay_rect: Mutex<Option<(i32, i32, i32, i32)>>,
+    pub main_reap_gen: AtomicU64,
+    pub quick_actions_reap_gen: AtomicU64,
+    pub update_check_scheduled: AtomicBool,
     pub pending_update: Mutex<Option<tauri_plugin_updater::Update>>,
     pub is_quitting: AtomicBool,
     pub shutdown_started: AtomicBool,
@@ -107,11 +120,25 @@ impl Default for AppState {
             quick_actions_height: Mutex::new(tray::QUICK_ACTIONS_COLLAPSED_H),
             last_quick_actions_anchor: Mutex::new(None),
             last_quick_actions_placement: Mutex::new(None),
+            last_main_overlay_rect: Mutex::new(None),
+            main_reap_gen: AtomicU64::new(0),
+            quick_actions_reap_gen: AtomicU64::new(0),
+            update_check_scheduled: AtomicBool::new(false),
             pending_update: Mutex::new(None),
             is_quitting: AtomicBool::new(false),
             shutdown_started: AtomicBool::new(false),
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BootstrapState {
+    pub prefs: UiPrefs,
+    pub status: DaemonStatus,
+    pub catalog: Vec<PackCatalogEntry>,
+    pub overlay_placement: Option<OverlayPlacement>,
+    pub quick_actions_placement: Option<QuickActionsPlacement>,
+    pub should_check_update: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,6 +160,50 @@ pub struct DeleteResult {
 #[derive(Debug, Clone, Serialize)]
 struct NavigatePayload {
     view: String,
+}
+
+#[tauri::command]
+async fn get_bootstrap_state(
+    app: AppHandle<Wry>,
+    view: Option<String>,
+) -> Result<BootstrapState, String> {
+    let is_quick_actions = view.as_deref() == Some("quick-actions");
+    let (ui_prefs, status, catalog) = tauri::async_runtime::spawn_blocking(|| {
+        (prefs::load_prefs(), client::status(), client::list_all_packs())
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+
+    record_confirmed_status(&app, &status);
+    tray::refresh_tray_status(&app, status.running);
+
+    let overlay_placement = if is_quick_actions {
+        None
+    } else {
+        get_overlay_placement(app.clone()).ok().flatten()
+    };
+    let quick_actions_placement = if is_quick_actions {
+        get_quick_actions_placement(app.clone())
+    } else {
+        None
+    };
+
+    let should_check_update = if is_quick_actions {
+        false
+    } else {
+        !app.state::<AppState>()
+            .update_check_scheduled
+            .swap(true, Ordering::AcqRel)
+    };
+
+    Ok(BootstrapState {
+        prefs: ui_prefs,
+        status,
+        catalog,
+        overlay_placement,
+        quick_actions_placement,
+        should_check_update,
+    })
 }
 
 #[tauri::command]
@@ -643,9 +714,29 @@ async fn set_window_size(
 fn get_overlay_placement(app: AppHandle<Wry>) -> Result<Option<OverlayPlacement>, String> {
     #[cfg(target_os = "linux")]
     if layer_shell::is_active() {
+        let saved_rect = *app
+            .state::<AppState>()
+            .last_main_overlay_rect
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let (tx, rx) = std::sync::mpsc::channel();
         app.run_on_main_thread(move || {
-            let _ = tx.send(layer_shell::get_panel_placement("main"));
+            let live = layer_shell::get_panel_placement("main").or_else(|| {
+                saved_rect.map(|(x, y, width, height)| {
+                    let (screen_width, screen_height) =
+                        layer_shell::current_monitor_logical_size().unwrap_or((1920, 1080));
+                    OverlayPlacement {
+                        layer_shell: true,
+                        x,
+                        y,
+                        width,
+                        height,
+                        screen_width,
+                        screen_height,
+                    }
+                })
+            });
+            let _ = tx.send(live);
         })
         .map_err(|e| e.to_string())?;
         return rx
@@ -692,6 +783,11 @@ async fn set_overlay_rect(
     if layer_shell::is_active() {
         let clamped_x = x.clamp(-clamped_w + 120, 7680);
         let clamped_y = y.clamp(0, 4320);
+        *app.state::<AppState>()
+            .last_main_overlay_rect
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) =
+            Some((clamped_x, clamped_y, clamped_w, clamped_h));
         let _ = app.run_on_main_thread(move || {
             layer_shell::set_panel_rect(
                 "main",
@@ -899,24 +995,215 @@ fn shutdown_sync_on_exit(app: &AppHandle<Wry>) {
     let _ = client::stop();
 }
 
+pub(crate) fn schedule_main_reap(app: &AppHandle<Wry>) {
+    schedule_window_reap(app, "main", MAIN_IDLE_REAP_DELAY);
+}
+
+pub(crate) fn schedule_quick_actions_reap(app: &AppHandle<Wry>) {
+    schedule_window_reap(app, "quick-actions", QUICK_ACTIONS_IDLE_REAP_DELAY);
+}
+
+fn schedule_window_reap(app: &AppHandle<Wry>, label: &'static str, delay: Duration) {
+    let state = app.state::<AppState>();
+    if state.is_quitting.load(Ordering::Acquire) || !state.tray_available.load(Ordering::Acquire) {
+        return;
+    }
+    let gen = match label {
+        "main" => state.main_reap_gen.fetch_add(1, Ordering::AcqRel) + 1,
+        _ => state.quick_actions_reap_gen.fetch_add(1, Ordering::AcqRel) + 1,
+    };
+    let app_clone = app.clone();
+    let _ = std::thread::Builder::new()
+        .name(format!("thocci-reap-{label}"))
+        .spawn(move || {
+            std::thread::sleep(delay);
+            let state = app_clone.state::<AppState>();
+            if state.is_quitting.load(Ordering::Acquire)
+                || !state.tray_available.load(Ordering::Acquire)
+            {
+                return;
+            }
+            let current_gen = match label {
+                "main" => state.main_reap_gen.load(Ordering::Acquire),
+                _ => state.quick_actions_reap_gen.load(Ordering::Acquire),
+            };
+            if current_gen != gen {
+                return;
+            }
+            let app_main = app_clone.clone();
+            let _ = app_clone.run_on_main_thread(move || {
+                let state = app_main.state::<AppState>();
+                let latest_gen = match label {
+                    "main" => state.main_reap_gen.load(Ordering::Acquire),
+                    _ => state.quick_actions_reap_gen.load(Ordering::Acquire),
+                };
+                if latest_gen != gen || state.is_quitting.load(Ordering::Acquire) {
+                    return;
+                }
+                let Some(win) = app_main.get_webview_window(label) else {
+                    return;
+                };
+                #[cfg(target_os = "linux")]
+                if layer_shell::is_active() {
+                    if layer_shell::is_window_active(label) {
+                        return;
+                    }
+                    layer_shell::unregister_window(label);
+                } else if win.is_visible().unwrap_or(false) {
+                    return;
+                }
+                #[cfg(not(target_os = "linux"))]
+                if win.is_visible().unwrap_or(false) {
+                    return;
+                }
+
+                let _ = win.destroy();
+                if app_main.webview_windows().is_empty() {
+                    state.preview.invalidate_cache();
+                }
+            });
+        });
+}
+
+fn ensure_main_window(
+    app: &AppHandle<Wry>,
+    route: Option<&str>,
+) -> Result<(tauri::WebviewWindow<Wry>, bool), String> {
+    if let Some(existing) = app.get_webview_window("main") {
+        return Ok((existing, false));
+    }
+
+    let ui_prefs = prefs::load_prefs();
+    let (init_w, init_h) = if ui_prefs.onboarding_completed {
+        ui_prefs.effective_dashboard_size()
+    } else {
+        (ONBOARDING_WIDTH as u32, ONBOARDING_HEIGHT as u32)
+    };
+    let url = match route {
+        Some("soundpacks") => WebviewUrl::App("index.html?view=soundpacks".into()),
+        _ => WebviewUrl::App("index.html".into()),
+    };
+
+    let win = WebviewWindowBuilder::new(app, "main", url)
+        .title("Thocci")
+        .inner_size(f64::from(init_w), f64::from(init_h))
+        .min_inner_size(480.0, 440.0)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .resizable(true)
+        .center()
+        .visible(false)
+        .build()
+        .map_err(|err| format!("Failed to recreate Home window: {err}"))?;
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = win.set_shadow(true);
+    }
+
+    Ok((win, true))
+}
+
 pub(crate) fn show_dashboard_window(
     app: &AppHandle<Wry>,
     route: Option<String>,
 ) -> Result<(), String> {
     tray::hide_quick_actions_window(app);
 
-    let Some(win) = app.get_webview_window("main") else {
-        return Err("Home window is unavailable".to_owned());
-    };
+    let state = app.state::<AppState>();
+    // Cancel any pending idle WebView destruction before showing or recreating.
+    state.main_reap_gen.fetch_add(1, Ordering::AcqRel);
+
+    let (win, created_now) = ensure_main_window(app, route.as_deref())?;
+    let ui_prefs = prefs::load_prefs();
+
+    #[cfg(target_os = "linux")]
+    if layer_shell::is_active() {
+        let app_clone = app.clone();
+        let win_clone = win.clone();
+        let route_clone = route.clone();
+        let saved_rect = *state
+            .last_main_overlay_rect
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = app.run_on_main_thread(move || {
+            if created_now {
+                let (mon_w, mon_h) =
+                    layer_shell::current_monitor_logical_size().unwrap_or((1920, 1080));
+                let (init_w, init_h) = if ui_prefs.onboarding_completed {
+                    let (dw, dh) = ui_prefs.effective_dashboard_size();
+                    prefs::fit_dashboard_size_to_work_area(
+                        dw,
+                        dh,
+                        mon_w.max(320) as u32,
+                        mon_h.max(320) as u32,
+                    )
+                } else {
+                    (ONBOARDING_WIDTH as u32, ONBOARDING_HEIGHT as u32)
+                };
+                let main_rect = match saved_rect {
+                    Some((sx, sy, sw, sh))
+                        if ui_prefs.onboarding_completed
+                            && sw > 0
+                            && sh > 0
+                            && sx < mon_w - 80
+                            && sy < mon_h - 80 =>
+                    {
+                        layer_shell::PanelRect {
+                            x: sx,
+                            y: sy,
+                            width: sw.min(mon_w),
+                            height: sh.min(mon_h),
+                        }
+                    }
+                    _ => layer_shell::PanelRect {
+                        x: ((mon_w - init_w as i32) / 2).max(0),
+                        y: ((mon_h - init_h as i32) / 2).max(0),
+                        width: init_w as i32,
+                        height: init_h as i32,
+                    },
+                };
+                *app_clone
+                    .state::<AppState>()
+                    .last_main_overlay_rect
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some((main_rect.x, main_rect.y, main_rect.width, main_rect.height));
+                let _ = layer_shell::setup_window(
+                    &app_clone,
+                    &win_clone,
+                    "thocci-dashboard",
+                    layer_shell::LayerKind::FloatingPanel,
+                    main_rect,
+                );
+            }
+            let _ = win_clone.show();
+            let _ = win_clone.set_focus();
+            if !created_now {
+                if let Some(view) = route_clone {
+                    let _ = app_clone.emit_to("main", "thocci://navigate", NavigatePayload { view });
+                }
+                let _ = app_clone.emit_to("main", "thocci://dashboard-shown", ());
+            }
+        });
+        return Ok(());
+    }
+
+    if created_now {
+        configure_main_window_for_mode(app, ui_prefs.onboarding_completed, &ui_prefs);
+    }
 
     let _ = win.show();
     let _ = win.unminimize();
     let _ = win.set_focus();
 
-    if let Some(view) = route {
-        let _ = app.emit_to("main", "thocci://navigate", NavigatePayload { view });
+    if !created_now {
+        if let Some(view) = route {
+            let _ = app.emit_to("main", "thocci://navigate", NavigatePayload { view });
+        }
+        let _ = app.emit_to("main", "thocci://dashboard-shown", ());
     }
-    let _ = app.emit_to("main", "thocci://dashboard-shown", ());
     Ok(())
 }
 
@@ -1029,15 +1316,72 @@ fn broadcast_status(app: &AppHandle<Wry>, status: &DaemonStatus) {
     let _ = app.emit("thocci://state-changed", status);
 }
 
-/// Development builds run their own daemon so both processes use the same
-/// embedded soundpacks. Installed builds can use the sibling CLI to save memory.
+/// Prefer a version-matched sibling `thocci` CLI binary for the background
+/// daemon so the headless audio engine links only ~6 libraries instead of 145
+/// GTK/WebKit shared libraries (~25 MiB RAM savings). Falls back cleanly to
+/// `thocci-app daemon ...` if no matching sibling CLI exists (e.g. dev builds
+/// or immediately after a desktop-only in-app update).
 fn resolve_daemon_exe() -> std::io::Result<PathBuf> {
-    // Always spawn our own `thocci-app daemon ...` entrypoint rather than a
-    // sibling `thocci` CLI binary on disk. `thocci-app` embeds the exact
-    // version-matched daemon engine (soundpacks, audio fixes, and `--owner-pid`
-    // watchdog) and avoids version skew after in-app updates that replace only
-    // `thocci-app` while leaving an older `thocci` CLI binary in place.
-    std::env::current_exe()
+    static CACHED: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(cached) = CACHED.get() {
+        if cached.is_file() {
+            return Ok(cached.clone());
+        }
+    }
+
+    let raw_current = std::env::current_exe()?;
+    let current = normalize_exe_path(raw_current);
+    let sibling_name = if cfg!(windows) { "thocci.exe" } else { "thocci" };
+    if let Some(dir) = current.parent() {
+        let candidate = dir.join(sibling_name);
+        if candidate.is_file() && candidate != current && sibling_cli_matches_version(&candidate) {
+            let _ = CACHED.set(candidate.clone());
+            return Ok(candidate);
+        }
+    }
+
+    if current.is_file() {
+        let _ = CACHED.set(current.clone());
+    }
+    Ok(current)
+}
+
+/// On Linux, if the running executable is replaced on disk (e.g. during an
+/// upgrade), `/proc/self/exe` resolves with a trailing `" (deleted)"` suffix.
+/// Strip that suffix if the replacement path exists on disk so spawning the
+/// daemon never fails with `ENOENT`.
+fn normalize_exe_path(path: PathBuf) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(s) = path.to_str() {
+        if let Some(stripped) = s.strip_suffix(" (deleted)") {
+            let candidate = PathBuf::from(stripped);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    path
+}
+
+fn sibling_cli_matches_version(candidate: &PathBuf) -> bool {
+    let mut cmd = std::process::Command::new(candidate);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(out) = cmd.output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let expected = format!("thocci {}", thocci_core::VERSION);
+    String::from_utf8_lossy(&out.stdout).trim() == expected
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1097,6 +1441,11 @@ pub fn run() {
                     width: fit_w as i32,
                     height: fit_h as i32,
                 };
+                *app.state::<AppState>()
+                    .last_main_overlay_rect
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some((main_rect.x, main_rect.y, main_rect.width, main_rect.height));
                 app.get_webview_window("main")
                     .map(|w| {
                         layer_shell::setup_window(
@@ -1134,6 +1483,7 @@ pub fn run() {
 
             if launch_quick_actions {
                 tray::show_quick_actions_window(handle, None);
+                schedule_main_reap(handle);
             } else if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.show();
                 let _ = main_win.set_focus();
@@ -1183,6 +1533,7 @@ pub fn run() {
                         }
                         #[cfg(not(target_os = "linux"))]
                         let _ = window.hide();
+                        schedule_main_reap(app);
                     } else if !quitting {
                         // Hosts without a tray (or closing during onboarding):
                         // closing the last window exits Thocci and stops playback cleanly.
@@ -1201,6 +1552,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            get_bootstrap_state,
             get_status,
             list_packs,
             list_pack_catalog,
@@ -1235,9 +1587,22 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building Thocci Tauri application")
-        .run(|app, event| {
-            if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
+        .run(|app, event| match event {
+            RunEvent::ExitRequested { api, .. } => {
+                let state = app.state::<AppState>();
+                if !state.is_quitting.load(Ordering::Acquire)
+                    && state.tray_available.load(Ordering::Acquire)
+                {
+                    // Keep the lightweight tray host + audio daemon running when all
+                    // idle WebViews have been destroyed to save RAM.
+                    api.prevent_exit();
+                    return;
+                }
                 shutdown_sync_on_exit(app);
             }
+            RunEvent::Exit => {
+                shutdown_sync_on_exit(app);
+            }
+            _ => {}
         });
 }

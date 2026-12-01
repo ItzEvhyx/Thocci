@@ -82,6 +82,14 @@ async function call(cmd, args = {}) {
     return invoke(cmd, args);
   }
   switch (cmd) {
+    case "get_bootstrap_state":
+      return {
+        prefs: { ...mockState.prefs, pinned_packs: [...mockState.prefs.pinned_packs] },
+        status: { ...mockState.status },
+        catalog: [...mockState.catalog],
+        overlay_placement: null,
+        quick_actions_placement: null,
+      };
     case "get_status":
       return { ...mockState.status };
     case "list_pack_catalog":
@@ -163,7 +171,7 @@ async function call(cmd, args = {}) {
       return Math.max(320, Math.min(600, Math.round(Number(args.height) || 320)));
     case "get_platform_info":
       return {
-        app_version: "1.1.4",
+        app_version: "1.1.5",
         os: "linux",
         arch: "x86_64",
         session_type: "browser-preview",
@@ -242,7 +250,7 @@ async function call(cmd, args = {}) {
     case "check_for_update":
       return {
         available: false,
-        currentVersion: "1.1.4",
+        currentVersion: "1.1.5",
         version: null,
         notes: null,
       };
@@ -255,6 +263,7 @@ async function call(cmd, args = {}) {
 }
 
 export const api = {
+  getBootstrapState: (view = null) => call("get_bootstrap_state", { view }),
   getStatus: () => call("get_status"),
   listPackCatalog: () => call("list_pack_catalog"),
   startDaemon: (volume = null) => call("start_daemon", { volume }),

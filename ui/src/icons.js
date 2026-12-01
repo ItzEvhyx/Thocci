@@ -2,7 +2,9 @@
  * Bundled SVG loader & cache for icons, mascot layers, and keyboard glyphs.
  */
 
-const textCache = new Map();
+import { INLINE_ASSETS } from "../vendor/inline-assets.js";
+
+const textCache = new Map(Object.entries(INLINE_ASSETS));
 
 export async function loadTextAsset(relPath) {
   if (textCache.has(relPath)) {
@@ -44,10 +46,18 @@ const UI_ICONS = [
 ];
 
 const iconMap = new Map();
+for (const name of UI_ICONS) {
+  const key = `./vendor/icons/${name}.svg`;
+  if (textCache.has(key)) {
+    iconMap.set(name, textCache.get(key));
+  }
+}
 
 export async function preloadUiIcons() {
+  const missing = UI_ICONS.filter((name) => !iconMap.has(name));
+  if (missing.length === 0) return;
   await Promise.all(
-    UI_ICONS.map(async (name) => {
+    missing.map(async (name) => {
       const svg = await loadTextAsset(`./vendor/icons/${name}.svg`);
       iconMap.set(name, svg);
     }),

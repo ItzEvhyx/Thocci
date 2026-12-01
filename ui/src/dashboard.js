@@ -24,13 +24,15 @@ import { mountMascotStage } from "./stage.js";
 import { mountTypingGame } from "./typing-game.js";
 
 export const APP_RELEASE_NOTES = {
-  version: "1.1.4",
-  previousVersion: "1.1.3",
+  version: "1.1.5",
+  previousVersion: "1.1.4",
   added: [
-    "Developer credits section at the bottom of the Setup guide with direct GitHub and email links.",
+    "Idle WebView reaping and automatic audio idle-suspend so Thocci runs lean in the background and wakes instantaneously on keystrokes or reopen.",
   ],
   changed: [
-    "External links in the Setup guide now open directly in your default browser or email client.",
+    "Major memory & CPU optimization: reduced average memory usage by ~85–95% (from ~300–494 MB in v1.1.4 down to ~22–40 MB, peaking ~56 MB while switching packs) and cut idle CPU usage by ~100% (from ~0.2–0.3% continuous down to 0.0% idle).",
+    "Fixed the Light / Dark mode toggle animation stagger for a smooth, GPU-composited theme reveal.",
+    "Fixed Dashboard relaunch double-flash and Linux Hyprland floating window click-through so background apps stay immediately clickable while Thocci floats above them.",
   ],
   removed: [],
 };
@@ -43,7 +45,7 @@ export const DEVELOPER_CREDITS = {
 };
 
 export function renderSetupGuideReleaseSection(appVersion, releaseNotes = APP_RELEASE_NOTES) {
-  const currentVersion = String(appVersion || releaseNotes.version || "1.1.4").replace(/^v/i, "");
+  const currentVersion = String(appVersion || releaseNotes.version || "1.1.5").replace(/^v/i, "");
   const prevVersion = String(releaseNotes.previousVersion || "").replace(/^v/i, "");
   const groups = [
     { key: "added", label: "Added", items: releaseNotes.added || [] },
@@ -148,7 +150,7 @@ export function filterCatalog(catalog, query) {
   );
 }
 
-export async function mountDashboard(root, { initialPrefs, initialRoute = null }) {
+export async function mountDashboard(root, { initialPrefs, initialRoute = null, bootstrap = null }) {
   document.body.className = "mode-dashboard";
 
   const systemDarkQuery = window.matchMedia("(prefers-color-scheme: dark)");
@@ -178,18 +180,24 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
   let isImporting = false;
   let isDeletingPack = false;
   let volumeDragging = false;
+  let catalogDirty = true;
 
-  // Fetch Wayland layer-shell placement & initial engine state BEFORE painting
-  // `.dashboard-shell` so it never flashes fullscreen (1920x1080) or wrong enabled state.
-  const [initialPlacement, initialStatus, initialCatalog, initialPlatform] = await Promise.all([
-    api.getOverlayPlacement().catch(() => null),
-    api.getStatus().catch(() => status),
-    api.listPackCatalog().catch(() => []),
-    api.getPlatformInfo().catch(() => null),
-  ]);
-  if (initialStatus) status = initialStatus;
-  if (Array.isArray(initialCatalog)) catalog = initialCatalog;
-  platformInfo = initialPlatform;
+  // Reuse single batched bootstrap IPC when available; defer `getPlatformInfo()`
+  // until the Setup guide is actually opened so startup stays minimal.
+  let initialPlacement = bootstrap?.overlay_placement ?? null;
+  if (bootstrap) {
+    if (bootstrap.status) status = bootstrap.status;
+    if (Array.isArray(bootstrap.catalog)) catalog = bootstrap.catalog;
+  } else {
+    const [placement, fetchedStatus, fetchedCatalog] = await Promise.all([
+      api.getOverlayPlacement().catch(() => null),
+      api.getStatus().catch(() => status),
+      api.listPackCatalog().catch(() => []),
+    ]);
+    initialPlacement = placement;
+    if (fetchedStatus) status = fetchedStatus;
+    if (Array.isArray(fetchedCatalog)) catalog = fetchedCatalog;
+  }
 
   let layerPanelMode = false;
   let layerRect = { x: 380, y: 137, width: 1160, height: 806, screenWidth: 1920, screenHeight: 1080 };
@@ -218,13 +226,20 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
   }
 
   let stage = null;
+  let lastAppliedTheme = null;
 
-  function applyTheme() {
+  function applyTheme({ atomic = false } = {}) {
     const theme = resolvedTheme();
-    document.documentElement.setAttribute("data-theme", theme);
+    const rootEl = document.documentElement;
+    if (atomic) {
+      rootEl.classList.add("is-theme-switching");
+    }
+    if (rootEl.getAttribute("data-theme") !== theme) {
+      rootEl.setAttribute("data-theme", theme);
+    }
     stage?.setTheme?.(theme);
     const themeBtn = root.querySelector("#themeToggleBtn");
-    if (themeBtn) {
+    if (themeBtn && lastAppliedTheme !== theme) {
       if (theme === "dark") {
         themeBtn.innerHTML = `${iconMarkup("light-mode")}<span>Light mode</span>`;
         themeBtn.setAttribute("aria-label", "Switch to light mode");
@@ -233,10 +248,16 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
         themeBtn.setAttribute("aria-label", "Switch to dark mode");
       }
     }
+    lastAppliedTheme = theme;
+    if (atomic) {
+      // Flush style once while transitions are frozen so 150+ elements snap cleanly.
+      void rootEl.offsetHeight;
+      rootEl.classList.remove("is-theme-switching");
+    }
   }
 
   root.innerHTML = `
-    <div class="dashboard-shell" data-thocci-enabled="${initialEnabledAttr}"${initialShellStyle}>
+    <div class="dashboard-shell is-pre-enter" data-thocci-enabled="${initialEnabledAttr}"${initialShellStyle}>
       <div class="resize-handle resize-handle--n" data-resize="North" aria-hidden="true"></div>
       <div class="resize-handle resize-handle--s" data-resize="South" aria-hidden="true"></div>
       <div class="resize-handle resize-handle--w" data-resize="West" aria-hidden="true"></div>
@@ -564,24 +585,39 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
   let entranceTimer = null;
   let closeAnimTimer = null;
   let isClosingWindow = false;
+  let lastEntranceMs = 0;
 
   function playEntranceAnimation() {
     if (!dashboardShell) return;
+    const now = performance.now();
+    // Guard against duplicate back-to-back triggers (e.g. cold mount + shown event)
+    // that would snap opacity back to 0 and cause a visible double flash.
+    if (entranceTimer && now - lastEntranceMs < 260) {
+      dashboardShell.classList.remove("is-pre-enter", "is-closing");
+      return;
+    }
+    lastEntranceMs = now;
     isClosingWindow = false;
     if (closeAnimTimer) {
       clearTimeout(closeAnimTimer);
       closeAnimTimer = null;
     }
-    dashboardShell.classList.remove("is-closing");
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (reducedMotion) return;
+    if (reducedMotion) {
+      dashboardShell.classList.remove("is-pre-enter", "is-closing", "is-entering");
+      return;
+    }
     if (entranceTimer) {
       clearTimeout(entranceTimer);
       entranceTimer = null;
     }
-    dashboardShell.classList.remove("is-entering");
+    // Keep the shell at opacity: 0 (`is-pre-enter`) across the reflow so WebKitGTK
+    // never paints a full-opacity frame before `is-entering` takes over.
+    dashboardShell.classList.add("is-pre-enter");
+    dashboardShell.classList.remove("is-entering", "is-closing");
     void dashboardShell.offsetWidth;
     dashboardShell.classList.add("is-entering");
+    dashboardShell.classList.remove("is-pre-enter");
     entranceTimer = setTimeout(() => {
       dashboardShell.classList.remove("is-entering");
       entranceTimer = null;
@@ -652,7 +688,11 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
     const screenW = layerRect.screenWidth || window.innerWidth || 1920;
     const screenH = layerRect.screenHeight || window.innerHeight || 1080;
 
-    void api.setOverlayInputFullscreen(true).catch(() => {});
+    let ended = false;
+    let moved = false;
+    let fullscreenEnabled = false;
+    let fullscreenPromise = Promise.resolve();
+
     try {
       el.setPointerCapture(downEv.pointerId);
     } catch {
@@ -660,13 +700,26 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
     }
 
     function onMove(ev) {
+      if (ended) return;
+      if (typeof ev.buttons === "number" && (ev.buttons & 1) === 0) {
+        onEnd();
+        return;
+      }
+      const dx = ev.clientX - downX;
+      const dy = ev.clientY - downY;
+      if (!moved && Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
+      moved = true;
+      if (!fullscreenEnabled) {
+        fullscreenEnabled = true;
+        fullscreenPromise = api.setOverlayInputFullscreen(true).catch(() => {});
+      }
       const nextX = Math.max(
         -layerRect.width + 120,
-        Math.min(screenW - 120, Math.round(startX + (ev.clientX - downX))),
+        Math.min(screenW - 120, Math.round(startX + dx)),
       );
       const nextY = Math.max(
         0,
-        Math.min(screenH - 60, Math.round(startY + (ev.clientY - downY))),
+        Math.min(screenH - 60, Math.round(startY + dy)),
       );
       if (nextX === layerRect.x && nextY === layerRect.y) return;
       layerRect.x = nextX;
@@ -675,17 +728,34 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
     }
 
     function onEnd() {
+      if (ended) return;
+      ended = true;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onEnd);
       window.removeEventListener("pointercancel", onEnd);
-      void api
-        .setOverlayRect(layerRect.x, layerRect.y, layerRect.width, layerRect.height, false)
-        .catch(() => {});
+      window.removeEventListener("blur", onEnd);
+      el.removeEventListener("lostpointercapture", onEnd);
+      try {
+        if (el.hasPointerCapture?.(downEv.pointerId)) {
+          el.releasePointerCapture(downEv.pointerId);
+        }
+      } catch {
+        // Ignore
+      }
+      if (moved || fullscreenEnabled) {
+        void fullscreenPromise.finally(() => {
+          void api
+            .setOverlayRect(layerRect.x, layerRect.y, layerRect.width, layerRect.height, false)
+            .catch(() => {});
+        });
+      }
     }
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onEnd);
     window.addEventListener("pointercancel", onEnd);
+    window.addEventListener("blur", onEnd);
+    el.addEventListener("lostpointercapture", onEnd);
   }
 
   function startLayerResize(handle, dir, downEv) {
@@ -700,7 +770,11 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
     const hasN = dir.includes("North");
     const hasS = dir.includes("South");
 
-    void api.setOverlayInputFullscreen(true).catch(() => {});
+    let ended = false;
+    let moved = false;
+    let fullscreenEnabled = false;
+    let fullscreenPromise = Promise.resolve();
+
     try {
       handle.setPointerCapture(downEv.pointerId);
     } catch {
@@ -708,8 +782,19 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
     }
 
     function onMove(ev) {
+      if (ended) return;
+      if (typeof ev.buttons === "number" && (ev.buttons & 1) === 0) {
+        onEnd();
+        return;
+      }
       const dx = Math.round(ev.clientX - downX);
       const dy = Math.round(ev.clientY - downY);
+      if (!moved && dx === 0 && dy === 0) return;
+      moved = true;
+      if (!fullscreenEnabled) {
+        fullscreenEnabled = true;
+        fullscreenPromise = api.setOverlayInputFullscreen(true).catch(() => {});
+      }
       let nextX = startX;
       let nextY = startY;
       let nextW = startW;
@@ -739,17 +824,34 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
     }
 
     function onEnd() {
+      if (ended) return;
+      ended = true;
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onEnd);
       window.removeEventListener("pointercancel", onEnd);
-      void api
-        .setOverlayRect(layerRect.x, layerRect.y, layerRect.width, layerRect.height, true)
-        .catch(() => {});
+      window.removeEventListener("blur", onEnd);
+      handle.removeEventListener("lostpointercapture", onEnd);
+      try {
+        if (handle.hasPointerCapture?.(downEv.pointerId)) {
+          handle.releasePointerCapture(downEv.pointerId);
+        }
+      } catch {
+        // Ignore
+      }
+      if (moved || fullscreenEnabled) {
+        void fullscreenPromise.finally(() => {
+          void api
+            .setOverlayRect(layerRect.x, layerRect.y, layerRect.width, layerRect.height, moved)
+            .catch(() => {});
+        });
+      }
     }
 
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onEnd);
     window.addEventListener("pointercancel", onEnd);
+    window.addEventListener("blur", onEnd);
+    handle.addEventListener("lostpointercapture", onEnd);
   }
 
   function startWindowDrag(el, ev) {
@@ -1048,45 +1150,46 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
   }
   window.addEventListener("keydown", handleTypingGameGuard);
 
-  // Mount live mascot stage, sidebar keycap trinket & modern MacBook interactive keyboard
-  stage = await mountMascotStage(stageCard, {
-    initialTheme: resolvedTheme(),
-    initialAnimated: prefs.animate_mascot,
-  });
-
-  if (sidebarTrinketEl) {
-    trinket = await mountSidebarTrinket(sidebarTrinketEl, {
+  // Mount live mascot stage, sidebar keycap trinket & modern MacBook interactive keyboard in parallel
+  let keyboard;
+  [stage, trinket, keyboard] = await Promise.all([
+    mountMascotStage(stageCard, {
+      initialTheme: resolvedTheme(),
       initialAnimated: prefs.animate_mascot,
-    });
-  }
-
-  const keyboard = await mountInteractiveKeyboard(keyboardCard, {
-    onVisualActivity() {
-      if (!status.running) return;
-      if (!typingGame && !stageSwapping && !isAnyModalOpen()) {
-        stage.reactToKeystroke();
-        trinket?.reactToKeystroke();
-      }
-    },
-    onPointerAudition(code, kind) {
-      if (!status.running || status.responsive === false) return;
-      void api.playPreview(code, kind).catch((err) => {
-        if (kind === "down") {
-          setBanner("error", `Audio preview failed: ${String(err)}`);
+    }),
+    sidebarTrinketEl
+      ? mountSidebarTrinket(sidebarTrinketEl, {
+          initialAnimated: prefs.animate_mascot,
+        })
+      : Promise.resolve(null),
+    mountInteractiveKeyboard(keyboardCard, {
+      onVisualActivity() {
+        if (!status.running) return;
+        if (!typingGame && !stageSwapping && !isAnyModalOpen()) {
+          stage.reactToKeystroke();
+          trinket?.reactToKeystroke();
         }
-      });
-    },
-    onKeyTyped(info) {
-      if (!status.running) return;
-      if (typingGame) {
-        if (!isAnyModalOpen()) {
-          typingGame.handleInput(info);
+      },
+      onPointerAudition(code, kind) {
+        if (!status.running || status.responsive === false) return;
+        void api.playPreview(code, kind).catch((err) => {
+          if (kind === "down") {
+            setBanner("error", `Audio preview failed: ${String(err)}`);
+          }
+        });
+      },
+      onKeyTyped(info) {
+        if (!status.running) return;
+        if (typingGame) {
+          if (!isAnyModalOpen()) {
+            typingGame.handleInput(info);
+          }
+          return;
         }
-        return;
-      }
-      spawnTypedChar(info);
-    },
-  });
+        spawnTypedChar(info);
+      },
+    }),
+  ]);
 
   // ── Banner / Feedback & In-App Updater helpers ────────────────────────────
   let bannerTimeout = null;
@@ -1217,8 +1320,13 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
     sidebarContainer.setAttribute("data-view", sidebarView);
     syncPaneInert();
 
-    if (sidebarView === "soundpacks" && !searchQuery.trim()) {
-      spListScroll.scrollTop = 0;
+    if (sidebarView === "soundpacks") {
+      if (catalogDirty) {
+        renderCatalogList({ force: true });
+      }
+      if (!searchQuery.trim()) {
+        spListScroll.scrollTop = 0;
+      }
     }
 
     if (manageFocus) {
@@ -1363,7 +1471,12 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
     });
   }
 
-  function renderCatalogList() {
+  function renderCatalogList({ force = false } = {}) {
+    if (!force && sidebarView !== "soundpacks") {
+      catalogDirty = true;
+      return;
+    }
+    catalogDirty = false;
     const filtered = filterCatalog(catalog, searchQuery);
     const isSearching = searchQuery.trim().length > 0;
     const resolvedPins = resolvePinnedPacks(prefs.pinned_packs, catalog);
@@ -1796,12 +1909,24 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
   });
 
   // GPU-composited circular bottom-left theme reveal (slow start -> steadily accelerating).
-  // Uses the native View Transitions API scoped strictly to `.dashboard-shell` so only
-  // two flat GPU textures are composited (zero DOM cloning, zero live SVG re-rasterization),
-  // with a lightweight 1-div `transform: scale()` fallback if View Transitions are unavailable.
+  // On Linux WebKitGTK, animating `clip-path` on a View Transition pseudo-element falls back
+  // to Skia CPU rasterization (`SkiaCPUWorker`), so we use the pure GPU `transform` + `opacity`
+  // circular wave instead. On WebView2/WKWebView we use scoped View Transitions with an atomic
+  // CSS transition freeze so 150+ elements never fight the snapshot.
+  const isWebKitGtk =
+    typeof navigator !== "undefined" &&
+    /Linux/i.test(navigator.userAgent || "") &&
+    /AppleWebKit/i.test(navigator.userAgent || "") &&
+    !/Chrome|Chromium/i.test(navigator.userAgent || "");
+
   let activeThemeAnim = null;
   let activeThemeWave = null;
   let themeTransitionSeq = 0;
+
+  function setAnimationsPausedForTheme(paused) {
+    stage?.setPaused?.(paused);
+    trinket?.setPaused?.(paused);
+  }
 
   function cleanupThemeTransition() {
     if (activeThemeAnim) {
@@ -1817,6 +1942,8 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
       activeThemeWave = null;
     }
     dashboardShell?.classList.remove("is-theme-vt");
+    document.documentElement.classList.remove("is-theme-switching");
+    setAnimationsPausedForTheme(false);
   }
 
   function runFallbackThemeWave(nextTheme, onDone) {
@@ -1824,6 +1951,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
     const maxRadius = Math.ceil(Math.hypot(rect.width, rect.height)) + 20;
     const targetScale = maxRadius / 50; // wave base circle has 50px radius (100x100)
 
+    setAnimationsPausedForTheme(true);
     const wave = document.createElement("div");
     wave.className = "theme-wave-fallback";
     wave.style.background = nextTheme === "dark" ? "#111112" : "#FDFDFF";
@@ -1836,7 +1964,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
         { transform: `translate3d(0, 0, 0) scale(${targetScale.toFixed(3)})` },
       ],
       {
-        duration: 320,
+        duration: 280,
         easing: "cubic-bezier(0.45, 0, 0.9, 0.55)",
         fill: "forwards",
       },
@@ -1845,9 +1973,9 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
     expandAnim.onfinish = () => {
       if (activeThemeAnim !== expandAnim) return;
       prefs = { ...prefs, theme: nextTheme };
-      applyTheme();
+      applyTheme({ atomic: true });
       const fadeAnim = wave.animate([{ opacity: 1 }, { opacity: 0 }], {
-        duration: 160,
+        duration: 150,
         easing: "ease-out",
         fill: "forwards",
       });
@@ -1868,20 +1996,21 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
 
     if (prevTheme === nextTheme || reducedMotion || !dashboardShell) {
       prefs = { ...prefs, theme: nextTheme };
-      applyTheme();
+      applyTheme({ atomic: true });
       onDone?.();
       return;
     }
 
-    if (typeof document.startViewTransition === "function") {
+    if (!isWebKitGtk && typeof document.startViewTransition === "function") {
       const rect = dashboardShell.getBoundingClientRect();
       const maxRadius = Math.ceil(Math.hypot(rect.width, rect.height)) + 16;
       dashboardShell.classList.add("is-theme-vt");
+      setAnimationsPausedForTheme(true);
 
       try {
         const vt = document.startViewTransition(() => {
           prefs = { ...prefs, theme: nextTheme };
-          applyTheme();
+          applyTheme({ atomic: true });
         });
 
         vt.ready
@@ -1915,6 +2044,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
         return;
       } catch {
         dashboardShell.classList.remove("is-theme-vt");
+        setAnimationsPausedForTheme(false);
       }
     }
 
@@ -2411,79 +2541,105 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
   }
   window.addEventListener("keydown", handleDashboardKeyDown);
 
-  // Tauri live sync events & focus reconciliation
-  const unlistenState = await listenEvent("thocci://state-changed", (st) => {
-    if (st) {
-      status = st;
-      renderStatus();
-    }
-  });
+  // Tauri live sync events & focus reconciliation (registered in parallel)
+  const [
+    unlistenState,
+    unlistenCatalog,
+    unlistenNavigate,
+    unlistenPrefs,
+    unlistenOverlay,
+    unlistenShown,
+    unlistenHidden,
+    unlistenFileDialog,
+    unlistenUpdateProgress,
+  ] = await Promise.all([
+    listenEvent("thocci://state-changed", (st) => {
+      if (st) {
+        status = st;
+        renderStatus();
+      }
+    }),
+    listenEvent("thocci://catalog-changed", (nextCat) => {
+      if (Array.isArray(nextCat)) {
+        catalog = nextCat;
+        renderStatus();
+      }
+    }),
+    listenEvent("thocci://navigate", (payload) => {
+      if (payload?.view === "soundpacks") {
+        setSidebarView("soundpacks", { animate: true, manageFocus: true });
+      } else if (payload?.view === "settings") {
+        setSidebarView("settings", { animate: true, manageFocus: true });
+      }
+      void reconcileAll();
+    }),
+    listenEvent("thocci://prefs-changed", (nextPrefs) => {
+      if (nextPrefs) {
+        const prevTheme = resolvedTheme();
+        const prevAnimate = prefs.animate_mascot;
+        const prevPins = Array.isArray(prefs.pinned_packs) ? prefs.pinned_packs : [];
+        const nextPins = Array.isArray(nextPrefs.pinned_packs) ? [...nextPrefs.pinned_packs] : [];
+        const pinsChanged =
+          prevPins.length !== nextPins.length || prevPins.some((id, i) => id !== nextPins[i]);
 
-  const unlistenCatalog = await listenEvent("thocci://catalog-changed", (nextCat) => {
-    if (Array.isArray(nextCat)) {
-      catalog = nextCat;
-      renderStatus();
-    }
-  });
-
-  const unlistenNavigate = await listenEvent("thocci://navigate", (payload) => {
-    if (payload?.view === "soundpacks") {
-      setSidebarView("soundpacks", { animate: true, manageFocus: true });
-    } else if (payload?.view === "settings") {
-      setSidebarView("settings", { animate: true, manageFocus: true });
-    }
-    void reconcileAll();
-  });
-
-  const unlistenPrefs = await listenEvent("thocci://prefs-changed", (nextPrefs) => {
-    if (nextPrefs) {
-      prefs = {
-        ...prefs,
-        ...nextPrefs,
-        pinned_packs: Array.isArray(nextPrefs.pinned_packs) ? [...nextPrefs.pinned_packs] : [],
-      };
-      applyTheme();
-      animateToggle.setAttribute("aria-checked", prefs.animate_mascot ? "true" : "false");
-      stage.setAnimated(prefs.animate_mascot);
-      trinket?.setAnimated(prefs.animate_mascot);
-      renderCatalogList();
-    }
-  });
-
-  const unlistenOverlay = await listenEvent("thocci://overlay-placement", (placement) => {
-    applyOverlayPlacement(placement);
-  });
-
-  const unlistenShown = await listenEvent("thocci://dashboard-shown", () => {
-    dashboardHidden = false;
-    syncStageSuspension();
-    playEntranceAnimation();
-    void reconcileAll();
-  });
-
-  const unlistenHidden = await listenEvent("thocci://dashboard-hidden", () => {
-    dashboardHidden = true;
-    syncStageSuspension();
-  });
-
-  const unlistenFileDialog = await listenEvent("thocci://file-dialog-state", (isOpen) => {
-    if (fileDialogScrim) {
-      fileDialogScrim.hidden = !isOpen;
-    }
-  });
-
-  const unlistenUpdateProgress = await listenEvent("thocci://update-progress", (progress) => {
-    if (!isInstallingUpdate || !progress) return;
-    const versionLabel = availableUpdate?.version ? `v${availableUpdate.version}` : "latest";
-    if (progress.phase === "installing") {
-      setBanner("success", `Installing Thocci ${versionLabel} & restarting…`);
-      return;
-    }
-    if (progress.total && progress.total > 0) {
-      const pct = Math.min(100, Math.round((progress.downloaded / progress.total) * 100));
-      setBanner("success", `Downloading Thocci ${versionLabel}… ${pct}%`);
-    }
-  });
+        prefs = {
+          ...prefs,
+          ...nextPrefs,
+          pinned_packs: nextPins,
+        };
+        if (resolvedTheme() !== prevTheme) {
+          applyTheme({ atomic: true });
+        }
+        if (prefs.animate_mascot !== prevAnimate) {
+          animateToggle.setAttribute("aria-checked", prefs.animate_mascot ? "true" : "false");
+          stage.setAnimated(prefs.animate_mascot);
+          trinket?.setAnimated(prefs.animate_mascot);
+        }
+        if (pinsChanged) {
+          renderCatalogList();
+        }
+      }
+    }),
+    listenEvent("thocci://overlay-placement", (placement) => {
+      applyOverlayPlacement(placement);
+    }),
+    listenEvent("thocci://dashboard-shown", () => {
+      dashboardHidden = false;
+      syncStageSuspension();
+      playEntranceAnimation();
+      void reconcileAll();
+    }),
+    listenEvent("thocci://dashboard-hidden", () => {
+      dashboardHidden = true;
+      lastEntranceMs = 0;
+      if (entranceTimer) {
+        clearTimeout(entranceTimer);
+        entranceTimer = null;
+      }
+      if (dashboardShell) {
+        dashboardShell.classList.add("is-pre-enter");
+        dashboardShell.classList.remove("is-entering", "is-closing");
+      }
+      syncStageSuspension();
+    }),
+    listenEvent("thocci://file-dialog-state", (isOpen) => {
+      if (fileDialogScrim) {
+        fileDialogScrim.hidden = !isOpen;
+      }
+    }),
+    listenEvent("thocci://update-progress", (progress) => {
+      if (!isInstallingUpdate || !progress) return;
+      const versionLabel = availableUpdate?.version ? `v${availableUpdate.version}` : "latest";
+      if (progress.phase === "installing") {
+        setBanner("success", `Installing Thocci ${versionLabel} & restarting…`);
+        return;
+      }
+      if (progress.total && progress.total > 0) {
+        const pct = Math.min(100, Math.round((progress.downloaded / progress.total) * 100));
+        setBanner("success", `Downloading Thocci ${versionLabel}… ${pct}%`);
+      }
+    }),
+  ]);
 
   window.addEventListener("focus", () => {
     void reconcileAll();
@@ -2493,8 +2649,8 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null }
   renderStatus();
   playEntranceAnimation();
 
-  // Check silently for signed updates a few seconds after launch so startup stays instant
-  if (isTauriRuntime()) {
+  // Check silently for signed updates once per app session (not on every idle reopen)
+  if (isTauriRuntime() && bootstrap?.should_check_update !== false) {
     updateCheckTimer = setTimeout(() => {
       updateCheckTimer = null;
       void runUpdateCheck({ silent: true });

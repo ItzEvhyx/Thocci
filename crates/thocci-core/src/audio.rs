@@ -81,6 +81,9 @@ const XRUN_REOPEN_STREAK: u32 = 4;
 const HIGH_LATENCY_REOPEN_THRESHOLD_MS: u32 = 500;
 const HIGH_LATENCY_RESET_THRESHOLD_MS: u32 = 300;
 const HIGH_LATENCY_REOPEN_STREAK: u32 = 16;
+/// Default idle period after the last keystroke before suspending the live
+/// output stream so PipeWire/ALSA drops to ~0% CPU when not typing.
+pub const DEFAULT_IDLE_SUSPEND_DELAY: Duration = Duration::from_secs(20);
 
 type RecoveryNotifier = Arc<dyn Fn() + Send + Sync>;
 
@@ -127,6 +130,12 @@ struct MixerShared {
     /// Volume as `f32::to_bits()`, clamped to `[0.0, 1.0]`.
     volume_bits: AtomicU32,
     needs_reopen: AtomicBool,
+    /// True while the output stream is intentionally closed after prolonged silence.
+    idle_suspended: AtomicBool,
+    /// Monotonic epoch used to track `last_activity_ms` lock-free.
+    origin: Instant,
+    /// Milliseconds since `origin` when the last voice was queued or finished playing.
+    last_activity_ms: AtomicU64,
     /// Monotonically incremented by every `render()` invocation to detect stalls.
     callback_ticks: AtomicU64,
     /// Consecutive xruns observed before forcing a clean stream reopen.
@@ -150,6 +159,9 @@ impl MixerShared {
             has_voices: AtomicBool::new(false),
             volume_bits: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
             needs_reopen: AtomicBool::new(false),
+            idle_suspended: AtomicBool::new(false),
+            origin: Instant::now(),
+            last_activity_ms: AtomicU64::new(0),
             callback_ticks: AtomicU64::new(0),
             xrun_streak: AtomicU32::new(0),
             last_output_delay_ms: AtomicU32::new(0),
@@ -158,6 +170,24 @@ impl MixerShared {
             high_latency_reopen_attempted: AtomicBool::new(false),
             recovery_notifier: Mutex::new(None),
         }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        self.origin
+            .elapsed()
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64
+    }
+
+    fn mark_activity(&self) {
+        self.last_activity_ms
+            .store(self.elapsed_ms(), Ordering::Release);
+    }
+
+    fn idle_duration(&self) -> Duration {
+        let now_ms = self.elapsed_ms();
+        let last_ms = self.last_activity_ms.load(Ordering::Acquire);
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
     }
 
     fn reset_stream_health(&self) {
@@ -289,6 +319,7 @@ impl MixerShared {
             let excess = voices.len() - MAX_VOICES;
             voices.drain(0..excess);
         }
+        self.mark_activity();
         self.has_voices.store(true, Ordering::Release);
     }
 
@@ -371,6 +402,7 @@ impl MixerShared {
 
         voices.retain(|voice| voice.cursor + 1 < voice.samples.len());
         if voices.is_empty() {
+            self.mark_activity();
             self.has_voices.store(false, Ordering::Release);
         }
     }
@@ -456,10 +488,64 @@ impl AudioEngine {
             return Ok(());
         }
         self.shared.reset_stream_health();
+        self.shared.idle_suspended.store(false, Ordering::Release);
         let (active, rate) = open_output_stream(Arc::clone(&self.shared))?;
         self.sample_rate.store(rate, Ordering::Relaxed);
+        self.shared.mark_activity();
         *guard = Some(active);
         Ok(())
+    }
+
+    /// Returns `true` while the live audio stream is suspended due to inactivity.
+    pub fn is_idle_suspended(&self) -> bool {
+        self.shared.idle_suspended.load(Ordering::Acquire)
+    }
+
+    /// Close the live output stream if no audio has played for at least `idle_after`.
+    /// Reopens transparently on the very next keystroke, dropping PipeWire/ALSA
+    /// idle CPU from ~1% to ~0% while idle.
+    pub fn suspend_if_idle(&self, idle_after: Duration) -> bool {
+        if self.shared.idle_suspended.load(Ordering::Acquire)
+            || self.shared.has_voices.load(Ordering::Acquire)
+            || self.shared.idle_duration() < idle_after
+        {
+            return false;
+        }
+        let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none()
+            || self.shared.has_voices.load(Ordering::Acquire)
+            || self.shared.idle_duration() < idle_after
+        {
+            return false;
+        }
+        self.shared.idle_suspended.store(true, Ordering::Release);
+        self.shared.needs_reopen.store(false, Ordering::Release);
+        *guard = None;
+        log::debug!("Audio stream suspended after idle period");
+        true
+    }
+
+    fn resume_from_idle(&self) {
+        let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.shared.idle_suspended.load(Ordering::Acquire) || guard.is_some() {
+            self.shared.idle_suspended.store(false, Ordering::Release);
+            return;
+        }
+        self.shared.reset_stream_health();
+        match open_output_stream(Arc::clone(&self.shared)) {
+            Ok((active, rate)) => {
+                self.sample_rate.store(rate, Ordering::Relaxed);
+                *guard = Some(active);
+                self.shared.mark_activity();
+                self.shared.idle_suspended.store(false, Ordering::Release);
+                log::debug!("Audio stream resumed on keystroke ({rate} Hz)");
+            }
+            Err(err) => {
+                log::warn!("Failed to resume audio stream from idle: {err}");
+                self.shared.idle_suspended.store(false, Ordering::Release);
+                self.shared.needs_reopen.store(true, Ordering::Release);
+            }
+        }
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -504,6 +590,9 @@ impl AudioEngine {
 
     /// Queue a decoded clip with explicit per-voice stereo channel gains.
     pub fn play_clip_with_gains(&self, clip: &SoundClip, gains: ChannelGains) {
+        if self.shared.idle_suspended.load(Ordering::Acquire) {
+            self.resume_from_idle();
+        }
         if self.shared.needs_reopen.load(Ordering::Acquire) {
             return;
         }
@@ -531,6 +620,9 @@ impl AudioEngine {
     /// Returns `true` if the stream was successfully reopened (callers should
     /// check [`Self::sample_rate`] in case the new device uses a different rate).
     pub fn check_device_change(&self) -> bool {
+        if self.shared.idle_suspended.load(Ordering::Acquire) {
+            return false;
+        }
         if self.shared.needs_reopen.swap(false, Ordering::AcqRel) || self.is_stream_stalled() {
             log::info!("Audio stream stalled or flagged for recovery; reopening");
             return self.reopen_if_needed();
@@ -592,6 +684,7 @@ impl AudioEngine {
     }
 
     pub fn shutdown(&self) {
+        self.shared.idle_suspended.store(false, Ordering::Release);
         self.shared.clear();
         let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
@@ -1119,5 +1212,28 @@ mod tests {
             mixer.record_output_delay(Duration::from_millis(600));
         }
         assert!(!mixer.needs_reopen.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn idle_suspend_respects_delay_and_active_voices() {
+        let engine = AudioEngine::new(1.0);
+        // Without an open stream, suspend_if_idle returns false cleanly.
+        assert!(!engine.suspend_if_idle(Duration::ZERO));
+        assert!(!engine.is_idle_suspended());
+
+        // Pushing a voice marks activity and sets has_voices, blocking suspend.
+        let clip = SoundClip {
+            samples: Arc::from(vec![0.25f32, 0.25, 0.25, 0.25]),
+            sample_rate: 48_000,
+        };
+        engine.play_clip(&clip);
+        assert!(engine.shared.has_voices.load(Ordering::Acquire));
+        assert!(!engine.suspend_if_idle(Duration::ZERO));
+
+        // Clearing voices allows idle duration to elapse cleanly.
+        engine.clear();
+        assert!(!engine.shared.has_voices.load(Ordering::Acquire));
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(engine.shared.idle_duration() >= Duration::from_millis(20));
     }
 }

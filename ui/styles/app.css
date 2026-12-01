@@ -85,7 +85,16 @@ body[data-layer-panel="true"] .onboarding-shell {
   view-transition-name: thocci-window;
 }
 
-/* Lightweight 1-div GPU fallback for engines without View Transitions */
+/* Freeze per-element color/shadow transitions during an atomic theme flip so
+   150+ keycaps/cards/rows never fight the theme reveal animation. */
+:root.is-theme-switching,
+:root.is-theme-switching *,
+:root.is-theme-switching *::before,
+:root.is-theme-switching *::after {
+  transition: none !important;
+}
+
+/* Lightweight 1-div GPU-composited radial theme wave (transform + opacity only) */
 .theme-wave-fallback {
   position: absolute;
   left: -50px;
@@ -97,6 +106,8 @@ body[data-layer-panel="true"] .onboarding-shell {
   z-index: 95;
   transform: translate3d(0, 0, 0) scale(0.01);
   will-change: transform, opacity;
+  contain: strict;
+  backface-visibility: hidden;
 }
 
 button,
@@ -789,6 +800,12 @@ body[data-layer-backdrop="true"] .qa-shell {
     opacity: 1;
     transform: translateY(0);
   }
+}
+
+.dashboard-shell.is-pre-enter,
+.onboarding-shell.is-pre-enter {
+  opacity: 0;
+  pointer-events: none;
 }
 
 .dashboard-shell.is-entering,

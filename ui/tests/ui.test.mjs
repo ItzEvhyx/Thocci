@@ -711,17 +711,18 @@ test("favourites, pin icons, silent onboarding, and flat warning feedback match 
 });
 
 test("setup guide displays current app version and Added/Changed/Removed changelog at the top", async () => {
-  assert.equal(APP_RELEASE_NOTES.version, "1.1.4");
-  assert.equal(APP_RELEASE_NOTES.previousVersion, "1.1.3");
+  assert.equal(APP_RELEASE_NOTES.version, "1.1.5");
+  assert.equal(APP_RELEASE_NOTES.previousVersion, "1.1.4");
   assert.ok(APP_RELEASE_NOTES.added.length > 0);
   assert.ok(APP_RELEASE_NOTES.changed.length > 0);
 
-  const sectionHtml = renderSetupGuideReleaseSection("1.1.4");
-  assert.match(sectionHtml, /class="guide-version-pill">v1\.1\.4</);
-  assert.match(sectionHtml, /Changes from v1\.1\.3/);
+  const sectionHtml = renderSetupGuideReleaseSection("1.1.5");
+  assert.match(sectionHtml, /class="guide-version-pill">v1\.1\.5</);
+  assert.match(sectionHtml, /Changes from v1\.1\.4/);
   assert.match(sectionHtml, /guide-change-tag--added">Added</);
   assert.match(sectionHtml, /guide-change-tag--changed">Changed</);
-  assert.match(sectionHtml, /Developer credits/i);
+  assert.match(sectionHtml, /22–40 MB/);
+  assert.match(sectionHtml, /Light \/ Dark mode/i);
 
   const dashboardSrc = fs.readFileSync(path.join(root, "ui", "src", "dashboard.js"), "utf8");
   const releaseIdx = dashboardSrc.indexOf("${renderSetupGuideReleaseSection(currentAppVersion)}");
@@ -735,7 +736,7 @@ test("setup guide displays current app version and Added/Changed/Removed changel
   globalThis.window = {};
   try {
     const platform = await api.getPlatformInfo();
-    assert.equal(platform.app_version, "1.1.4");
+    assert.equal(platform.app_version, "1.1.5");
   } finally {
     if (prevWindow === undefined) {
       delete globalThis.window;

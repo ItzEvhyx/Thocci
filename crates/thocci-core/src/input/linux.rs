@@ -7,9 +7,10 @@
 //! reconnected keyboards resume seamlessly.
 
 use std::collections::HashSet;
+use std::ffi::CString;
 use std::fs;
 use std::io::ErrorKind;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,13 +23,14 @@ use crate::input::{KeyCallback, KeyEvent, KeyEventKind, KeyListener};
 use crate::keymap::{self, KEY_A};
 use crate::{Error, Result};
 
-const POLL_TIMEOUT_MS: i32 = 250;
+const FALLBACK_POLL_TIMEOUT_MS: i32 = 1000;
 const RESCAN_INTERVAL: Duration = Duration::from_secs(2);
 /// Highest standard Linux keyboard `KEY_*` code before `BTN_MISC` (0x100 = 256).
 const MAX_KEYBOARD_KEYCODE: u16 = 248;
 
 pub struct LinuxEvdevListener {
     stop: Arc<AtomicBool>,
+    wake_wr: Option<RawFd>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -36,7 +38,43 @@ impl LinuxEvdevListener {
     pub fn new() -> Self {
         Self {
             stop: Arc::new(AtomicBool::new(false)),
+            wake_wr: None,
             thread: None,
+        }
+    }
+}
+
+fn create_wake_pipe() -> Option<(RawFd, RawFd)> {
+    let mut fds = [0 as RawFd; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return None;
+    }
+    Some((fds[0], fds[1]))
+}
+
+fn create_input_inotify() -> Option<RawFd> {
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let path = CString::new("/dev/input").ok()?;
+    let mask = libc::IN_CREATE | libc::IN_DELETE | libc::IN_ATTRIB | libc::IN_MOVED_TO;
+    let wd = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) };
+    if wd < 0 {
+        unsafe {
+            libc::close(fd);
+        }
+        return None;
+    }
+    Some(fd)
+}
+
+fn drain_fd(fd: RawFd) {
+    let mut buf = [0u8; 256];
+    loop {
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
+        if n <= 0 {
+            break;
         }
     }
 }
@@ -46,17 +84,59 @@ impl KeyListener for LinuxEvdevListener {
         let devices = discover_keyboards(&HashSet::new())?;
         self.stop.store(false, Ordering::Release);
         let stop = Arc::clone(&self.stop);
+        let (wake_rd, wake_wr) = match create_wake_pipe() {
+            Some((rd, wr)) => (Some(rd), Some(wr)),
+            None => (None, None),
+        };
+        let inotify_fd = create_input_inotify();
 
         let handle = thread::Builder::new()
             .name("thocci-evdev".to_owned())
-            .spawn(move || poll_loop(devices, on_key, stop))
-            .map_err(|err| Error::new(format!("Could not spawn evdev thread: {err}")))?;
+            .spawn(move || {
+                poll_loop(devices, on_key, stop, wake_rd, inotify_fd);
+                if let Some(rd) = wake_rd {
+                    unsafe {
+                        libc::close(rd);
+                    }
+                }
+                if let Some(ifd) = inotify_fd {
+                    unsafe {
+                        libc::close(ifd);
+                    }
+                }
+            })
+            .map_err(|err| {
+                if let Some(rd) = wake_rd {
+                    unsafe {
+                        libc::close(rd);
+                    }
+                }
+                if let Some(wr) = wake_wr {
+                    unsafe {
+                        libc::close(wr);
+                    }
+                }
+                if let Some(ifd) = inotify_fd {
+                    unsafe {
+                        libc::close(ifd);
+                    }
+                }
+                Error::new(format!("Could not spawn evdev thread: {err}"))
+            })?;
+        self.wake_wr = wake_wr;
         self.thread = Some(handle);
         Ok(())
     }
 
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(wr) = self.wake_wr.take() {
+            let byte: u8 = 1;
+            unsafe {
+                let _ = libc::write(wr, &byte as *const u8 as *const libc::c_void, 1);
+                libc::close(wr);
+            }
+        }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -157,42 +237,79 @@ fn input_dir_mtime() -> Option<SystemTime> {
     fs::metadata("/dev/input").ok()?.modified().ok()
 }
 
-fn poll_loop(mut devices: Vec<OpenedKeyboard>, on_key: KeyCallback, stop: Arc<AtomicBool>) {
+fn poll_loop(
+    mut devices: Vec<OpenedKeyboard>,
+    on_key: KeyCallback,
+    stop: Arc<AtomicBool>,
+    wake_rd: Option<RawFd>,
+    inotify_fd: Option<RawFd>,
+) {
     let mut last_rescan = Instant::now();
     let mut last_dir_mtime = input_dir_mtime();
     let mut force_rescan = false;
 
     while !stop.load(Ordering::Acquire) {
-        if last_rescan.elapsed() >= RESCAN_INTERVAL {
-            let cur_mtime = input_dir_mtime();
-            if force_rescan || devices.is_empty() || cur_mtime != last_dir_mtime {
-                let open_paths: HashSet<PathBuf> = devices.iter().map(|d| d.path.clone()).collect();
-                if let Ok(newly_found) = discover_keyboards(&open_paths) {
-                    devices.extend(newly_found);
-                }
-                last_dir_mtime = cur_mtime;
-                force_rescan = false;
+        let should_rescan = if inotify_fd.is_some() {
+            force_rescan || (devices.is_empty() && last_rescan.elapsed() >= RESCAN_INTERVAL)
+        } else {
+            last_rescan.elapsed() >= RESCAN_INTERVAL
+                && (force_rescan || devices.is_empty() || input_dir_mtime() != last_dir_mtime)
+        };
+
+        if should_rescan {
+            let open_paths: HashSet<PathBuf> = devices.iter().map(|d| d.path.clone()).collect();
+            if let Ok(newly_found) = discover_keyboards(&open_paths) {
+                devices.extend(newly_found);
             }
+            last_dir_mtime = input_dir_mtime();
+            force_rescan = false;
             last_rescan = Instant::now();
         }
 
-        if devices.is_empty() {
-            thread::sleep(Duration::from_millis(POLL_TIMEOUT_MS as u64));
-            continue;
-        }
-
-        let mut fds: Vec<libc::pollfd> = devices
-            .iter()
-            .map(|kb| libc::pollfd {
+        let dev_count = devices.len();
+        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(dev_count + 2);
+        for kb in &devices {
+            fds.push(libc::pollfd {
                 fd: kb.device.as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
-            })
-            .collect();
+            });
+        }
+        let wake_idx = wake_rd.map(|fd| {
+            let idx = fds.len();
+            fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            idx
+        });
+        let inotify_idx = inotify_fd.map(|fd| {
+            let idx = fds.len();
+            fds.push(libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            idx
+        });
+
+        if fds.is_empty() {
+            thread::sleep(Duration::from_millis(FALLBACK_POLL_TIMEOUT_MS as u64));
+            continue;
+        }
+
+        // Sleep indefinitely (0 idle wake-ups/sec) when both wake pipe and inotify
+        // are available and at least one keyboard is open; otherwise poll periodically.
+        let timeout_ms = if wake_rd.is_some() && inotify_fd.is_some() && !devices.is_empty() {
+            -1
+        } else {
+            FALLBACK_POLL_TIMEOUT_MS
+        };
 
         // SAFETY: `fds` points to a contiguous slice of `pollfd` valid for the call.
         let ready =
-            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, POLL_TIMEOUT_MS) };
+            unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
         if ready < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == ErrorKind::Interrupted {
@@ -206,8 +323,28 @@ fn poll_loop(mut devices: Vec<OpenedKeyboard>, on_key: KeyCallback, stop: Arc<At
             continue;
         }
 
+        if let Some(idx) = wake_idx {
+            if (fds[idx].revents & libc::POLLIN) != 0 {
+                if let Some(rd) = wake_rd {
+                    drain_fd(rd);
+                }
+                break;
+            }
+        }
+
+        if let Some(idx) = inotify_idx {
+            if (fds[idx].revents & libc::POLLIN) != 0 {
+                if let Some(ifd) = inotify_fd {
+                    drain_fd(ifd);
+                }
+                // Give udev a moment to finish setting device node permissions before rescanning.
+                force_rescan = true;
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+
         let mut disconnected = Vec::new();
-        for (idx, pfd) in fds.iter().enumerate() {
+        for (idx, pfd) in fds[..dev_count].iter().enumerate() {
             if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
                 disconnected.push(idx);
                 continue;

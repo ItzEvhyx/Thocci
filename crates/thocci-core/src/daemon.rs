@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::audio::{apply_low_latency_env, AudioEngine, ChannelGains};
+use crate::audio::{
+    apply_low_latency_env, AudioEngine, ChannelGains, DEFAULT_IDLE_SUSPEND_DELAY,
+};
 use crate::control::ControlServer;
 use crate::input::{create_listener, KeyEvent, KeyEventKind};
 use crate::keymap;
@@ -293,7 +295,8 @@ fn run_daemon_inner(config: DaemonConfig, owner: SessionOwner) -> Result<()> {
     }
 
     let device_check_interval = Duration::from_secs(2);
-    let owner_check_interval = Duration::from_millis(250);
+    let owner_check_interval = Duration::from_secs(1);
+    let idle_poll_interval = Duration::from_secs(10);
     let mut last_device_check = Instant::now();
     {
         let mut stop_guard = state.stop_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -310,20 +313,32 @@ fn run_daemon_inner(config: DaemonConfig, owner: SessionOwner) -> Result<()> {
             }
 
             let recovery_requested = state.audio_recovery_pending.swap(false, Ordering::AcqRel);
+            let suspended = state.audio.is_idle_suspended();
             let remaining_device =
                 device_check_interval.saturating_sub(last_device_check.elapsed());
-            if recovery_requested || remaining_device.is_zero() {
+
+            if recovery_requested || (!suspended && remaining_device.is_zero()) {
                 drop(stop_guard);
-                if state.audio.check_device_change() {
-                    state.sync_pack_sample_rate();
+                if recovery_requested || !state.audio.suspend_if_idle(DEFAULT_IDLE_SUSPEND_DELAY) {
+                    if state.audio.check_device_change() {
+                        state.sync_pack_sample_rate();
+                    } else if !state.audio.is_idle_suspended() {
+                        // Also keep pack sample rate aligned if idle resume switched devices.
+                        state.sync_pack_sample_rate();
+                    }
                 }
                 last_device_check = Instant::now();
                 stop_guard = state.stop_lock.lock().unwrap_or_else(|e| e.into_inner());
                 continue;
             }
+            let base_wait = if suspended {
+                idle_poll_interval
+            } else {
+                remaining_device
+            };
             let wait_for = match state.owner {
-                SessionOwner::Desktop(_) => remaining_device.min(owner_check_interval),
-                SessionOwner::Cli => remaining_device,
+                SessionOwner::Desktop(_) => base_wait.min(owner_check_interval),
+                SessionOwner::Cli => base_wait,
             };
             let (next_guard, _) = state
                 .stop_signal

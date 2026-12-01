@@ -982,13 +982,16 @@ pub fn toggle_quick_actions_anchored(app: &AppHandle<Wry>, anchor: Option<Rect>)
 }
 
 pub fn show_quick_actions_window(app: &AppHandle<Wry>, anchor: Option<Rect>) {
+    let state = app.state::<AppState>();
+    // Cancel any pending idle WebView destruction before showing or recreating.
+    state.quick_actions_reap_gen.fetch_add(1, Ordering::AcqRel);
+
     let Some((win, created_now)) = ensure_quick_actions_window(app) else {
         return;
     };
     #[cfg(not(target_os = "linux"))]
     let _ = created_now;
 
-    let state = app.state::<AppState>();
     state
         .last_quick_actions_show_ms
         .store(now_ms(), Ordering::Release);
@@ -1162,6 +1165,7 @@ pub fn hide_quick_actions_window(app: &AppHandle<Wry>) {
             crate::layer_shell::hide_window("quick-actions");
             let _ = app_clone.emit_to("quick-actions", "thocci://quick-actions-hidden", ());
         });
+        crate::schedule_quick_actions_reap(app);
         return;
     }
 
@@ -1169,6 +1173,7 @@ pub fn hide_quick_actions_window(app: &AppHandle<Wry>) {
         let _ = win.hide();
         let _ = app.emit_to("quick-actions", "thocci://quick-actions-hidden", ());
     }
+    crate::schedule_quick_actions_reap(app);
 }
 
 fn position_quick_actions(
