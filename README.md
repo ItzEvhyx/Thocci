@@ -59,7 +59,7 @@ Direct downloads always point to the latest release — ready to run without ope
 | Platform | Direct download | Notes |
 | --- | --- | --- |
 | **Windows** (x64) | [**Thocci-Setup-x64.exe**](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-Setup-x64.exe) | Per-user installer (no admin prompt required). Adds a Start Menu shortcut and uninstaller. |
-| **macOS** (Apple Silicon & Intel) | [**Thocci-macOS.dmg**](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-macOS.dmg) | Universal `.dmg` (or download [Apple Silicon](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-macOS-AppleSilicon.dmg) / [Intel](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-macOS-Intel.dmg)). Drag **Thocci** to Applications. |
+| **macOS** (Apple Silicon & Intel) | [**Thocci-macOS.dmg**](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-macOS.dmg) | Universal `.dmg` (or download [Apple Silicon](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-macOS-AppleSilicon.dmg) / [Intel](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-macOS-Intel.dmg)). Drag **Thocci** to Applications. See [macOS troubleshooting](#macos-troubleshooting) if Gatekeeper blocks first launch. |
 | **Linux** (Debian / Ubuntu) | [**Thocci-Linux-x64.deb**](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-Linux-x64.deb) · [**Thocci-Linux-arm64.deb**](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-Linux-arm64.deb) | Other distros (Arch, Fedora, NixOS, etc.) can use the one-line terminal installer below. |
 
 ### Install via terminal (desktop app + CLI)
@@ -127,10 +127,33 @@ Use `npm run build` to create local desktop bundles under `target/release/bundle
 ## Permissions
 
 - **Windows** uses the interactive-session keyboard hook. Thocci generally needs to run at the same privilege level as the apps you type in.
-- **macOS** uses **System Settings → Privacy & Security → Input Monitoring**. Allow the capture binary shown in Thocci's **Setup guide**, then toggle playback or relaunch if prompted.
+- **macOS** uses **System Settings → Privacy & Security → Input Monitoring**. Allow **Thocci** (or the capture binary shown in Thocci's **Setup guide**), then quit and reopen Thocci. See [macOS troubleshooting](#macos-troubleshooting) if macOS blocks the `.dmg`/app or if you accidentally closed the Input Monitoring popup.
 - **Linux** uses `/dev/input/event*` for keyboard capture. Run `sudo usermod -aG input "$USER"`, then sign out and back in.
 
 You can browse soundpacks and click the on-screen keys while setting up system-wide playback.
+
+### macOS troubleshooting
+
+#### "Unverified developer" or blocked from opening (no Terminal required)
+
+Because Thocci is distributed outside the Mac App Store without an Apple Developer notarization certificate, macOS Gatekeeper blocks the first launch:
+
+1. If your browser warns about the `.dmg` download, choose **Keep** or **Allow**, then open the `.dmg` and drag **Thocci** into **Applications**.
+2. Try opening **Thocci** from **Applications** once. When macOS blocks it, click **Done** or **OK** (do **not** click *Move to Trash*).
+3. Open **System Settings → Privacy & Security**, scroll down to the **Security** section, and click **Open Anyway** next to the Thocci message.
+4. Authenticate with Touch ID or your Mac password, then click **Open** to confirm. You only need to do this once per version.
+
+> On macOS 14 Sonoma and earlier, you can also Control-click (right-click) **Thocci** in **Applications** → **Open** → **Open**. If macOS instead reports that Thocci is *"damaged and can't be opened"*, run `xattr -cr /Applications/Thocci.app` in Terminal to clear the quarantine attribute, then open it again.
+
+#### Closed the Input Monitoring popup (no sound in other apps)
+
+If you accidentally dismissed macOS's Input Monitoring prompt (or background sound stopped after updating Thocci):
+
+1. Open **System Settings → Privacy & Security → Input Monitoring**.
+2. If **Thocci** is already listed, toggle it **On**.
+3. If **Thocci** is not listed, click the **`+`** button at the bottom of the list, authenticate, select **Applications → Thocci.app** (or press `Cmd + Shift + G` to select the capture executable shown in **Setup guide** if using the CLI), and click **Open**.
+4. If an older **Thocci** entry is already toggled on after an update but still silent, select it, click **`-`** to remove it, then re-add **Thocci.app** using **`+`**.
+5. **Quit Thocci completely** (`Cmd + Q` or **Quit Thocci** in **Setup guide**) and reopen it, then turn **Enable Thocci** on.
 
 ## Terminal guide
 

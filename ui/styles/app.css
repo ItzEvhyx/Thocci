@@ -2795,6 +2795,10 @@ body[data-layer-backdrop="true"] .qa-shell {
   animation: shell-intro-group 240ms ease-out 255ms both;
 }
 
+.modal-backdrop.is-entering .guide-section:nth-of-type(8) {
+  animation: shell-intro-group 240ms ease-out 290ms both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .modal-backdrop.is-entering,
   .modal-backdrop.is-closing,

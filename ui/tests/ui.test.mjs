@@ -14,6 +14,7 @@ import {
   isPointerBlurControl,
   isTextEditableElement,
   renderSetupGuideCreditsSection,
+  renderSetupGuideMacosTroubleshootingSection,
   renderSetupGuideReleaseSection,
 } from "../src/dashboard.js";
 import {
@@ -711,18 +712,18 @@ test("favourites, pin icons, silent onboarding, and flat warning feedback match 
 });
 
 test("setup guide displays current app version and Added/Changed/Removed changelog at the top", async () => {
-  assert.equal(APP_RELEASE_NOTES.version, "1.1.5");
-  assert.equal(APP_RELEASE_NOTES.previousVersion, "1.1.4");
+  assert.equal(APP_RELEASE_NOTES.version, "1.1.6");
+  assert.equal(APP_RELEASE_NOTES.previousVersion, "1.1.5");
   assert.ok(APP_RELEASE_NOTES.added.length > 0);
   assert.ok(APP_RELEASE_NOTES.changed.length > 0);
 
-  const sectionHtml = renderSetupGuideReleaseSection("1.1.5");
-  assert.match(sectionHtml, /class="guide-version-pill">v1\.1\.5</);
-  assert.match(sectionHtml, /Changes from v1\.1\.4/);
+  const sectionHtml = renderSetupGuideReleaseSection("1.1.6");
+  assert.match(sectionHtml, /class="guide-version-pill">v1\.1\.6</);
+  assert.match(sectionHtml, /Changes from v1\.1\.5/);
   assert.match(sectionHtml, /guide-change-tag--added">Added</);
   assert.match(sectionHtml, /guide-change-tag--changed">Changed</);
-  assert.match(sectionHtml, /22–40 MB/);
-  assert.match(sectionHtml, /Light \/ Dark mode/i);
+  assert.match(sectionHtml, /Open Anyway/);
+  assert.match(sectionHtml, /Input Monitoring/);
 
   const dashboardSrc = fs.readFileSync(path.join(root, "ui", "src", "dashboard.js"), "utf8");
   const releaseIdx = dashboardSrc.indexOf("${renderSetupGuideReleaseSection(currentAppVersion)}");
@@ -736,7 +737,7 @@ test("setup guide displays current app version and Added/Changed/Removed changel
   globalThis.window = {};
   try {
     const platform = await api.getPlatformInfo();
-    assert.equal(platform.app_version, "1.1.5");
+    assert.equal(platform.app_version, "1.1.6");
   } finally {
     if (prevWindow === undefined) {
       delete globalThis.window;
@@ -765,6 +766,42 @@ test("setup guide renders developer credits at the bottom pointing to ItzEvhyx /
   assert.ok(
     recoveryIdx > 0 && creditsIdx > recoveryIdx,
     "developer credits section must appear at the bottom of the Setup guide after Recovery from common issues",
+  );
+});
+
+test("setup guide renders macOS troubleshooting section only on macOS", () => {
+  assert.equal(renderSetupGuideMacosTroubleshootingSection("linux", "/usr/bin/thocci"), "");
+  assert.equal(renderSetupGuideMacosTroubleshootingSection("windows", "C:\\thocci.exe"), "");
+  assert.equal(renderSetupGuideMacosTroubleshootingSection("desktop", "thocci"), "");
+  assert.equal(renderSetupGuideMacosTroubleshootingSection("", "thocci"), "");
+  assert.equal(renderSetupGuideMacosTroubleshootingSection(null), "");
+
+  const macosHtml = renderSetupGuideMacosTroubleshootingSection(
+    "macos",
+    "/Applications/Thocci.app/Contents/MacOS/thocci",
+  );
+  assert.match(macosHtml, /class="guide-section guide-macos-troubleshooting"/);
+  assert.match(macosHtml, /<h3>4\. macOS troubleshooting<\/h3>/);
+  assert.match(macosHtml, /Open Anyway/);
+  assert.match(macosHtml, /xattr -cr \/Applications\/Thocci\.app/);
+  assert.match(macosHtml, /Input Monitoring/);
+  assert.match(macosHtml, /Applications → Thocci\.app/);
+  assert.match(macosHtml, /\/Applications\/Thocci\.app\/Contents\/MacOS\/thocci/);
+
+  const dashboardSrc = fs.readFileSync(path.join(root, "ui", "src", "dashboard.js"), "utf8");
+  const recoveryIdx = dashboardSrc.indexOf("<h3>3. Recovery from common issues</h3>");
+  const macosIdx = dashboardSrc.indexOf(
+    "${renderSetupGuideMacosTroubleshootingSection(info.os, info.daemon_exe)}",
+  );
+  const creditsIdx = dashboardSrc.indexOf("${renderSetupGuideCreditsSection()}");
+  assert.ok(
+    recoveryIdx > 0 && macosIdx > recoveryIdx && creditsIdx > macosIdx,
+    "macOS troubleshooting section must be wired between Recovery from common issues and Credits",
+  );
+  assert.match(
+    dashboardSrc,
+    /if \(!platformInfo\)\s*\{\s*platformInfo = await api\.getPlatformInfo\(\)/,
+    "openSetupGuide must fetch platformInfo before rendering so OS detection works on first open",
   );
 });
 

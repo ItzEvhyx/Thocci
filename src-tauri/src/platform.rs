@@ -145,8 +145,10 @@ pub fn collect_platform_info(tray_available: bool, daemon_exe: &Path) -> Platfor
             permission_title: "macOS Input Monitoring".to_owned(),
             permission_steps: vec![
                 "Open System Settings -> Privacy & Security -> Input Monitoring.".to_owned(),
-                format!("Enable access for Thocci ({daemon_path})."),
-                "Return to Thocci and toggle Enable Thocci. If macOS prompts to quit and reopen, relaunch Thocci for the permission to apply.".to_owned(),
+                format!(
+                    "Enable access for Thocci ({daemon_path}). If Thocci isn't listed (e.g. if you closed the prompt), click + at the bottom of the list and add Thocci from Applications."
+                ),
+                "Quit Thocci completely and reopen it so macOS applies the permission, then toggle Enable Thocci on.".to_owned(),
             ],
         }
     }

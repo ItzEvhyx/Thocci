@@ -24,15 +24,14 @@ import { mountMascotStage } from "./stage.js";
 import { mountTypingGame } from "./typing-game.js";
 
 export const APP_RELEASE_NOTES = {
-  version: "1.1.5",
-  previousVersion: "1.1.4",
+  version: "1.1.6",
+  previousVersion: "1.1.5",
   added: [
-    "Idle WebView reaping and automatic audio idle-suspend so Thocci runs lean in the background and wakes instantaneously on keystrokes or reopen.",
+    "macOS-only troubleshooting section in Setup guide covering Gatekeeper “unverified developer” bypass (System Settings → Privacy & Security → Open Anyway, no Terminal required) and manual Input Monitoring setup when the permission popup is closed.",
   ],
   changed: [
-    "Major memory & CPU optimization: reduced average memory usage by ~85–95% (from ~300–494 MB in v1.1.4 down to ~22–40 MB, peaking ~56 MB while switching packs) and cut idle CPU usage by ~100% (from ~0.2–0.3% continuous down to 0.0% idle).",
-    "Fixed the Light / Dark mode toggle animation stagger for a smooth, GPU-composited theme reveal.",
-    "Fixed Dashboard relaunch double-flash and Linux Hyprland floating window click-through so background apps stay immediately clickable while Thocci floats above them.",
+    "Setup guide now loads platform info immediately on first open so OS-specific permissions and troubleshooting display right away.",
+    "Expanded macOS Input Monitoring instructions to cover adding Thocci manually via + and refreshing stale entries after updates.",
   ],
   removed: [],
 };
@@ -45,7 +44,7 @@ export const DEVELOPER_CREDITS = {
 };
 
 export function renderSetupGuideReleaseSection(appVersion, releaseNotes = APP_RELEASE_NOTES) {
-  const currentVersion = String(appVersion || releaseNotes.version || "1.1.5").replace(/^v/i, "");
+  const currentVersion = String(appVersion || releaseNotes.version || "1.1.6").replace(/^v/i, "");
   const prevVersion = String(releaseNotes.previousVersion || "").replace(/^v/i, "");
   const groups = [
     { key: "added", label: "Added", items: releaseNotes.added || [] },
@@ -76,6 +75,35 @@ export function renderSetupGuideReleaseSection(appVersion, releaseNotes = APP_RE
           )
           .join("")}
       </div>
+    </section>
+  `;
+}
+
+export function renderSetupGuideMacosTroubleshootingSection(os, daemonExe = "") {
+  if (String(os || "").toLowerCase() !== "macos") {
+    return "";
+  }
+  const captureNote = daemonExe
+    ? ` (or press <strong>Cmd+Shift+G</strong> to pick <code class="guide-code">${escapeHtml(daemonExe)}</code> if using the CLI)`
+    : "";
+  return `
+    <section class="guide-section guide-macos-troubleshooting" aria-label="macOS troubleshooting">
+      <h3>4. macOS troubleshooting</h3>
+      <p class="guide-troubleshooting-label"><strong>Blocked as an “unverified developer” (no Terminal required):</strong></p>
+      <ol>
+        <li>If your browser warns about the <code class="guide-code">.dmg</code> download, choose <strong>Keep</strong> or <strong>Allow</strong>, then open the disk image and drag <strong>Thocci</strong> into <strong>Applications</strong>.</li>
+        <li>Try opening <strong>Thocci</strong> from <strong>Applications</strong> once. When macOS blocks it, click <strong>Done</strong> or <strong>OK</strong> (do not click <em>Move to Trash</em>).</li>
+        <li>Open <strong>System Settings → Privacy &amp; Security</strong>, scroll down to <strong>Security</strong>, click <strong>Open Anyway</strong> next to the Thocci message, authenticate, and click <strong>Open</strong>.</li>
+        <li>On macOS 14 Sonoma and earlier, you can also right-click <strong>Thocci</strong> in <strong>Applications</strong> → <strong>Open</strong> → <strong>Open</strong>. If macOS instead says Thocci is “damaged and can’t be opened,” run <code class="guide-code">xattr -cr /Applications/Thocci.app</code> in Terminal and reopen it.</li>
+      </ol>
+      <p class="guide-troubleshooting-label" style="margin-top:10px"><strong>Accidentally closed the Input Monitoring popup (no sound in other apps):</strong></p>
+      <ol>
+        <li>Open <strong>System Settings → Privacy &amp; Security → Input Monitoring</strong>.</li>
+        <li>If <strong>Thocci</strong> is already listed, turn its switch <strong>On</strong>.</li>
+        <li>If <strong>Thocci</strong> isn’t listed, click <strong>+</strong> at the bottom of the list, authenticate with Touch ID or your password, choose <strong>Applications → Thocci.app</strong>${captureNote}, and click <strong>Open</strong>.</li>
+        <li>If an older <strong>Thocci</strong> entry is already on after an update but still silent, select it, click <strong>−</strong> to remove it, then add <strong>Thocci.app</strong> back with <strong>+</strong>.</li>
+        <li>Click <strong>Quit Thocci</strong> below (or press <strong>Cmd+Q</strong>), reopen Thocci, and turn on <strong>Enable Thocci</strong>.</li>
+      </ol>
     </section>
   `;
 }
@@ -1280,7 +1308,9 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
       ?.addEventListener("click", () => {
         void runUpdateInstall();
       });
-    bannerSlot.querySelector('[data-action="guide"]')?.addEventListener("click", openSetupGuide);
+    bannerSlot.querySelector('[data-action="guide"]')?.addEventListener("click", (ev) => {
+      void openSetupGuide({ focusClose: ev.detail === 0 });
+    });
     bannerSlot.querySelector('[data-action="dismiss"]')?.addEventListener("click", () => {
       setBanner(null, "");
     });
@@ -2071,8 +2101,10 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
   let setupGuideOpenedByKeyboard = false;
   let modalAnimTimer = null;
   let isClosingModal = false;
+  let setupGuideOpenSeq = 0;
 
-  function openSetupGuide({ focusClose = false, animate = true } = {}) {
+  async function openSetupGuide({ focusClose = false, animate = true } = {}) {
+    const openSeq = ++setupGuideOpenSeq;
     setupGuideOpenedByKeyboard = Boolean(focusClose);
     isClosingModal = false;
     guideSuspended = true;
@@ -2080,6 +2112,10 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
     if (modalAnimTimer) {
       clearTimeout(modalAnimTimer);
       modalAnimTimer = null;
+    }
+    if (!platformInfo) {
+      platformInfo = await api.getPlatformInfo().catch(() => null);
+      if (isClosingModal || openSeq !== setupGuideOpenSeq) return;
     }
     const info = platformInfo || {
       app_version: APP_RELEASE_NOTES.version,
@@ -2176,6 +2212,8 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
             </ul>
           </section>
 
+          ${renderSetupGuideMacosTroubleshootingSection(info.os, info.daemon_exe)}
+
           ${renderSetupGuideCreditsSection()}
         </div>
         <footer class="modal-footer">
@@ -2228,7 +2266,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
     refreshBtn.addEventListener("click", async () => {
       platformInfo = await api.getPlatformInfo().catch(() => platformInfo);
       await reconcileAll();
-      openSetupGuide({ focusClose: false, animate: false });
+      await openSetupGuide({ focusClose: false, animate: false });
     });
     updateBtn?.addEventListener("click", async () => {
       if (availableUpdate?.version) {
@@ -2283,6 +2321,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
   }
 
   function closeSetupGuide({ restoreFocus = false } = {}) {
+    setupGuideOpenSeq += 1;
     if (setupGuideModal.hidden || isClosingModal) return;
     if (modalAnimTimer) {
       clearTimeout(modalAnimTimer);
@@ -2320,7 +2359,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
   }
 
   setupGuideBtn.addEventListener("click", (ev) => {
-    openSetupGuide({ focusClose: ev.detail === 0 });
+    void openSetupGuide({ focusClose: ev.detail === 0 });
   });
   setupGuideModal.addEventListener("click", (ev) => {
     if (ev.target === setupGuideModal) closeSetupGuide({ restoreFocus: false });
