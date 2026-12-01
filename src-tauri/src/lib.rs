@@ -93,6 +93,7 @@ pub(crate) struct AppState {
     pub quick_actions_height: Mutex<f64>,
     pub last_quick_actions_anchor: Mutex<Option<Rect>>,
     pub last_quick_actions_placement: Mutex<Option<QuickActionsPlacement>>,
+    #[cfg(target_os = "linux")]
     pub last_main_overlay_rect: Mutex<Option<(i32, i32, i32, i32)>>,
     pub main_reap_gen: AtomicU64,
     pub quick_actions_reap_gen: AtomicU64,
@@ -120,6 +121,7 @@ impl Default for AppState {
             quick_actions_height: Mutex::new(tray::QUICK_ACTIONS_COLLAPSED_H),
             last_quick_actions_anchor: Mutex::new(None),
             last_quick_actions_placement: Mutex::new(None),
+            #[cfg(target_os = "linux")]
             last_main_overlay_rect: Mutex::new(None),
             main_reap_gen: AtomicU64::new(0),
             quick_actions_reap_gen: AtomicU64::new(0),
@@ -169,7 +171,11 @@ async fn get_bootstrap_state(
 ) -> Result<BootstrapState, String> {
     let is_quick_actions = view.as_deref() == Some("quick-actions");
     let (ui_prefs, status, catalog) = tauri::async_runtime::spawn_blocking(|| {
-        (prefs::load_prefs(), client::status(), client::list_all_packs())
+        (
+            prefs::load_prefs(),
+            client::status(),
+            client::list_all_packs(),
+        )
     })
     .await
     .map_err(|err| err.to_string())?;
@@ -1182,7 +1188,8 @@ pub(crate) fn show_dashboard_window(
             let _ = win_clone.set_focus();
             if !created_now {
                 if let Some(view) = route_clone {
-                    let _ = app_clone.emit_to("main", "thocci://navigate", NavigatePayload { view });
+                    let _ =
+                        app_clone.emit_to("main", "thocci://navigate", NavigatePayload { view });
                 }
                 let _ = app_clone.emit_to("main", "thocci://dashboard-shown", ());
             }
@@ -1331,7 +1338,11 @@ fn resolve_daemon_exe() -> std::io::Result<PathBuf> {
 
     let raw_current = std::env::current_exe()?;
     let current = normalize_exe_path(raw_current);
-    let sibling_name = if cfg!(windows) { "thocci.exe" } else { "thocci" };
+    let sibling_name = if cfg!(windows) {
+        "thocci.exe"
+    } else {
+        "thocci"
+    };
     if let Some(dir) = current.parent() {
         let candidate = dir.join(sibling_name);
         if candidate.is_file() && candidate != current && sibling_cli_matches_version(&candidate) {

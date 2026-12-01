@@ -6,9 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::audio::{
-    apply_low_latency_env, AudioEngine, ChannelGains, DEFAULT_IDLE_SUSPEND_DELAY,
-};
+use crate::audio::{apply_low_latency_env, AudioEngine, ChannelGains, DEFAULT_IDLE_SUSPEND_DELAY};
 use crate::control::ControlServer;
 use crate::input::{create_listener, KeyEvent, KeyEventKind};
 use crate::keymap;

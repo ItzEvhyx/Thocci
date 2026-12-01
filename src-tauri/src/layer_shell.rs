@@ -765,17 +765,14 @@ pub fn setup_window(
         LAYER_RUNTIME.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 if let Some(rt) = guard.as_mut() {
-                    let was_fullscreen = rt
-                        .specs
-                        .get_mut(&blur_label)
-                        .is_some_and(|spec| {
-                            if spec.kind == LayerKind::FloatingPanel && spec.input_fullscreen {
-                                spec.input_fullscreen = false;
-                                true
-                            } else {
-                                false
-                            }
-                        });
+                    let was_fullscreen = rt.specs.get_mut(&blur_label).is_some_and(|spec| {
+                        if spec.kind == LayerKind::FloatingPanel && spec.input_fullscreen {
+                            spec.input_fullscreen = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
                     if was_fullscreen {
                         sync_input_mask_for(rt, &blur_label);
                     }
