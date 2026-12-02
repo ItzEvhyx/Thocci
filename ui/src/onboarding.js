@@ -2,7 +2,7 @@
  * First-launch Welcome / Onboarding surface (480 x 474).
  */
 
-import { api, currentTauriWindow, listenEvent } from "./bridge.js";
+import { api, currentTauriWindow, isTauriRuntime, listenEvent } from "./bridge.js";
 import { iconMarkup } from "./icons.js";
 
 export async function mountOnboarding(root, { onComplete }) {
@@ -25,12 +25,8 @@ export async function mountOnboarding(root, { onComplete }) {
       screenHeight: Math.round(initialPlacement.screenHeight || window.innerHeight || 1080),
     };
   }
-  const initialStyle = layerPanelMode
-    ? ` style="left:${layerRect.x}px;top:${layerRect.y}px;width:${layerRect.width}px;height:${layerRect.height}px"`
-    : "";
-
   root.innerHTML = `
-    <main class="onboarding-shell is-entering"${initialStyle} data-tauri-drag-region aria-label="Welcome to Thocci">
+    <main class="onboarding-shell is-entering" data-tauri-drag-region aria-label="Welcome to Thocci">
       <button id="onboardingCloseBtn" type="button" class="onboarding-close-btn" aria-label="Close Thocci">×</button>
       <div class="onboarding-illustration-frame" data-tauri-drag-region>
         <img src="./vendor/illustrations/onboarding.svg" alt="Thocci perched on a black spacebar between Command and K keycaps" draggable="false" />
@@ -52,18 +48,30 @@ export async function mountOnboarding(root, { onComplete }) {
   let busy = false;
   setTimeout(() => shell?.classList.remove("is-entering"), 420);
 
+  function stripNativeDragRegions() {
+    for (const dragEl of root.querySelectorAll("[data-tauri-drag-region]")) {
+      dragEl.removeAttribute("data-tauri-drag-region");
+    }
+  }
+
   function applyLayerPanelRect() {
-    if (!layerPanelMode) return;
+    if (!layerPanelMode || !shell) return;
     shell.style.left = `${layerRect.x}px`;
     shell.style.top = `${layerRect.y}px`;
     shell.style.width = `${layerRect.width}px`;
     shell.style.height = `${layerRect.height}px`;
   }
 
+  if (layerPanelMode) {
+    stripNativeDragRegions();
+    applyLayerPanelRect();
+  }
+
   function applyPlacement(placement) {
     if (!placement || !placement.layerShell) return;
     layerPanelMode = true;
     document.body.dataset.layerPanel = "true";
+    stripNativeDragRegions();
     layerRect = {
       x: Math.round(placement.x),
       y: Math.round(placement.y),
@@ -78,6 +86,14 @@ export async function mountOnboarding(root, { onComplete }) {
   let unlistenOverlay = () => {};
   void listenEvent("thocci://overlay-placement", applyPlacement).then((fn) => {
     unlistenOverlay = fn;
+    if (!layerPanelMode && isTauriRuntime()) {
+      void api
+        .getOverlayPlacement()
+        .then((placement) => {
+          if (placement?.layerShell) applyPlacement(placement);
+        })
+        .catch(() => {});
+    }
   });
 
   shell.addEventListener("pointerdown", (ev) => {
@@ -107,10 +123,22 @@ export async function mountOnboarding(root, { onComplete }) {
         );
         applyLayerPanelRect();
       };
+      let ended = false;
       const onEnd = () => {
+        if (ended) return;
+        ended = true;
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onEnd);
         window.removeEventListener("pointercancel", onEnd);
+        window.removeEventListener("blur", onEnd);
+        shell.removeEventListener("lostpointercapture", onEnd);
+        try {
+          if (shell.hasPointerCapture?.(ev.pointerId)) {
+            shell.releasePointerCapture(ev.pointerId);
+          }
+        } catch {
+          // Ignore
+        }
         void api
           .setOverlayRect(layerRect.x, layerRect.y, layerRect.width, layerRect.height, false)
           .catch(() => {});
@@ -118,14 +146,30 @@ export async function mountOnboarding(root, { onComplete }) {
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onEnd);
       window.addEventListener("pointercancel", onEnd);
+      window.addEventListener("blur", onEnd);
+      shell.addEventListener("lostpointercapture", onEnd);
     } else {
       void currentTauriWindow()?.startDragging?.().catch(() => {});
     }
   });
 
-  closeBtn.addEventListener("click", () => {
-    void currentTauriWindow()?.close?.().catch(() => {});
-  });
+  function closeOnboarding() {
+    if (isTauriRuntime()) {
+      void api.closeDashboard().catch(() => currentTauriWindow()?.close?.().catch(() => {}));
+    } else {
+      void currentTauriWindow()?.close?.().catch(() => {});
+    }
+  }
+
+  closeBtn.addEventListener("click", closeOnboarding);
+
+  function handleKeyDown(ev) {
+    if (ev.key === "Escape" && layerPanelMode) {
+      ev.preventDefault();
+      closeOnboarding();
+    }
+  }
+  window.addEventListener("keydown", handleKeyDown);
 
   async function finish() {
     if (busy) return;
@@ -147,6 +191,7 @@ export async function mountOnboarding(root, { onComplete }) {
   return {
     destroy() {
       unlistenOverlay();
+      window.removeEventListener("keydown", handleKeyDown);
       cta.removeEventListener("click", finish);
     },
   };

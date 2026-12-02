@@ -23,6 +23,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use cairo::{RectangleInt, Region};
@@ -45,6 +46,27 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
 };
 
 static LAYER_SHELL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PANEL_PLACEMENT_CACHE: OnceLock<Mutex<HashMap<String, OverlayPlacement>>> = OnceLock::new();
+
+fn placement_cache() -> &'static Mutex<HashMap<String, OverlayPlacement>> {
+    PANEL_PLACEMENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_panel_placement(label: &str, placement: &OverlayPlacement) {
+    if let Ok(mut map) = placement_cache().lock() {
+        map.insert(label.to_owned(), placement.clone());
+    }
+}
+
+/// Thread-safe, lock-free-of-main-thread read of the latest `OverlayPlacement`
+/// for a `FloatingPanel`. Safe to call from both sync and async Tauri commands
+/// without risking main-thread deadlock or channel timeouts.
+pub fn get_cached_panel_placement(label: &str) -> Option<OverlayPlacement> {
+    placement_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(label).cloned())
+}
 
 pub fn is_active() -> bool {
     LAYER_SHELL_ACTIVE.load(Ordering::Acquire)
@@ -385,20 +407,19 @@ fn process_pending_events(rt: &mut LayerShellRuntime) -> Vec<gtk::ApplicationWin
                     }
                     match spec.kind {
                         LayerKind::FloatingPanel => {
+                            let placement = OverlayPlacement {
+                                layer_shell: true,
+                                x: spec.rect.x,
+                                y: spec.rect.y,
+                                width: spec.rect.width,
+                                height: spec.rect.height,
+                                screen_width: spec.screen_width,
+                                screen_height: spec.screen_height,
+                            };
+                            cache_panel_placement(&label, &placement);
                             if let Some(app) = rt.app_handle.as_ref() {
-                                let _ = app.emit_to(
-                                    &label,
-                                    "thocci://overlay-placement",
-                                    OverlayPlacement {
-                                        layer_shell: true,
-                                        x: spec.rect.x,
-                                        y: spec.rect.y,
-                                        width: spec.rect.width,
-                                        height: spec.rect.height,
-                                        screen_width: spec.screen_width,
-                                        screen_height: spec.screen_height,
-                                    },
-                                );
+                                let _ =
+                                    app.emit_to(&label, "thocci://overlay-placement", placement);
                             }
                         }
                         LayerKind::BarPopup => {
@@ -727,6 +748,20 @@ pub fn setup_window(
                     popup_max_height: (mon_h - 60).max(320),
                 },
             );
+            if kind == LayerKind::FloatingPanel {
+                cache_panel_placement(
+                    &label,
+                    &OverlayPlacement {
+                        layer_shell: true,
+                        x: initial_rect.x,
+                        y: initial_rect.y,
+                        width: initial_rect.width,
+                        height: initial_rect.height,
+                        screen_width: mon_w,
+                        screen_height: mon_h,
+                    },
+                );
+            }
             rt.windows.insert(label.clone(), gtk_win.clone());
             sync_input_mask_for(rt, &label);
         }
@@ -814,16 +849,20 @@ pub fn set_panel_rect(label: &str, rect: PanelRect, emit_to_webview: bool) {
         if let Some(spec) = rt.specs.get_mut(label) {
             spec.rect = rect;
             spec.input_fullscreen = false;
+            let placement = OverlayPlacement {
+                layer_shell: true,
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                screen_width: spec.screen_width,
+                screen_height: spec.screen_height,
+            };
+            if spec.kind == LayerKind::FloatingPanel {
+                cache_panel_placement(label, &placement);
+            }
             if emit_to_webview {
-                placement_to_emit = Some(OverlayPlacement {
-                    layer_shell: true,
-                    x: rect.x,
-                    y: rect.y,
-                    width: rect.width,
-                    height: rect.height,
-                    screen_width: spec.screen_width,
-                    screen_height: spec.screen_height,
-                });
+                placement_to_emit = Some(placement);
             }
         }
         sync_input_mask_for(rt, label);
@@ -885,6 +924,7 @@ pub fn set_panel_input_fullscreen(label: &str, fullscreen: bool) {
 }
 
 /// Read the current `OverlayPlacement` for a `FloatingPanel`.
+#[allow(dead_code)]
 pub fn get_panel_placement(label: &str) -> Option<OverlayPlacement> {
     LAYER_RUNTIME.with(|cell| {
         cell.borrow().as_ref().and_then(|rt| {

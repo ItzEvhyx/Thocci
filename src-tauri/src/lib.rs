@@ -720,34 +720,27 @@ async fn set_window_size(
 fn get_overlay_placement(app: AppHandle<Wry>) -> Result<Option<OverlayPlacement>, String> {
     #[cfg(target_os = "linux")]
     if layer_shell::is_active() {
+        if let Some(cached) = layer_shell::get_cached_panel_placement("main") {
+            return Ok(Some(cached));
+        }
         let saved_rect = *app
             .state::<AppState>()
             .last_main_overlay_rect
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let (tx, rx) = std::sync::mpsc::channel();
-        app.run_on_main_thread(move || {
-            let live = layer_shell::get_panel_placement("main").or_else(|| {
-                saved_rect.map(|(x, y, width, height)| {
-                    let (screen_width, screen_height) =
-                        layer_shell::current_monitor_logical_size().unwrap_or((1920, 1080));
-                    OverlayPlacement {
-                        layer_shell: true,
-                        x,
-                        y,
-                        width,
-                        height,
-                        screen_width,
-                        screen_height,
-                    }
-                })
-            });
-            let _ = tx.send(live);
-        })
-        .map_err(|e| e.to_string())?;
-        return rx
-            .recv_timeout(std::time::Duration::from_millis(500))
-            .map_err(|e| e.to_string());
+        return Ok(saved_rect.map(|(x, y, width, height)| {
+            let (screen_width, screen_height) =
+                layer_shell::current_monitor_logical_size().unwrap_or((1920, 1080));
+            OverlayPlacement {
+                layer_shell: true,
+                x,
+                y,
+                width,
+                height,
+                screen_width,
+                screen_height,
+            }
+        }));
     }
     let _ = app;
     Ok(None)
@@ -883,6 +876,12 @@ async fn get_platform_info(app: AppHandle<Wry>) -> Result<PlatformInfo, String> 
 #[tauri::command]
 fn open_dashboard(app: AppHandle<Wry>, route: Option<String>) -> Result<(), String> {
     show_dashboard_window(&app, route)
+}
+
+#[tauri::command]
+fn close_dashboard(app: AppHandle<Wry>) -> Result<(), String> {
+    handle_main_window_close(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1111,6 +1110,35 @@ fn ensure_main_window(
     Ok((win, true))
 }
 
+fn handle_main_window_close(app: &AppHandle<Wry>) {
+    let state = app.state::<AppState>();
+    let quitting = state.is_quitting.load(Ordering::Acquire);
+    let has_tray = state.tray_available.load(Ordering::Acquire);
+    if !quitting && has_tray {
+        let _ = app.emit_to("main", "thocci://dashboard-hidden", ());
+        #[cfg(target_os = "linux")]
+        if layer_shell::is_active() {
+            let _ = app.run_on_main_thread(|| {
+                layer_shell::hide_window("main");
+            });
+        } else if let Some(window) = app.get_webview_window("main") {
+            let _ = window.hide();
+        }
+        #[cfg(not(target_os = "linux"))]
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.hide();
+        }
+        schedule_main_reap(app);
+    } else if !quitting {
+        // Hosts without a tray (or closing during onboarding):
+        // closing the last window exits Thocci and stops playback cleanly.
+        let app_handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            shutdown_and_exit(app_handle).await;
+        });
+    }
+}
+
 pub(crate) fn show_dashboard_window(
     app: &AppHandle<Wry>,
     route: Option<String>,
@@ -1187,6 +1215,9 @@ pub(crate) fn show_dashboard_window(
             let _ = win_clone.show();
             let _ = win_clone.set_focus();
             if !created_now {
+                if let Some(placement) = layer_shell::get_cached_panel_placement("main") {
+                    let _ = app_clone.emit_to("main", "thocci://overlay-placement", placement);
+                }
                 if let Some(view) = route_clone {
                     let _ =
                         app_clone.emit_to("main", "thocci://navigate", NavigatePayload { view });
@@ -1528,31 +1559,10 @@ pub fn run() {
                 }
                 ("main", WindowEvent::CloseRequested { api, .. }) => {
                     let app = window.app_handle();
-                    let state = app.state::<AppState>();
-                    let quitting = state.is_quitting.load(Ordering::Acquire);
-                    let has_tray = state.tray_available.load(Ordering::Acquire);
-                    if !quitting && has_tray {
+                    let quitting = app.state::<AppState>().is_quitting.load(Ordering::Acquire);
+                    if !quitting {
                         api.prevent_close();
-                        let _ = app.emit_to("main", "thocci://dashboard-hidden", ());
-                        #[cfg(target_os = "linux")]
-                        if layer_shell::is_active() {
-                            let _ = app.run_on_main_thread(|| {
-                                layer_shell::hide_window("main");
-                            });
-                        } else {
-                            let _ = window.hide();
-                        }
-                        #[cfg(not(target_os = "linux"))]
-                        let _ = window.hide();
-                        schedule_main_reap(app);
-                    } else if !quitting {
-                        // Hosts without a tray (or closing during onboarding):
-                        // closing the last window exits Thocci and stops playback cleanly.
-                        api.prevent_close();
-                        let app_handle = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            shutdown_and_exit(app_handle).await;
-                        });
+                        handle_main_window_close(app);
                     }
                 }
                 #[cfg(windows)]
@@ -1589,6 +1599,7 @@ pub fn run() {
             complete_onboarding,
             get_platform_info,
             open_dashboard,
+            close_dashboard,
             open_quick_actions,
             hide_quick_actions,
             check_for_update,

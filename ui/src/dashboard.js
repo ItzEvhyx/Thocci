@@ -241,9 +241,6 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
       screenHeight: Math.round(initialPlacement.screenHeight || window.innerHeight || 1080),
     };
   }
-  const initialShellStyle = layerPanelMode
-    ? ` style="left:${layerRect.x}px;top:${layerRect.y}px;width:${layerRect.width}px;height:${layerRect.height}px;--shell-h:${layerRect.height}px"`
-    : "";
   const initialEnabledAttr = status.running ? "true" : "false";
 
   function resolvedTheme() {
@@ -285,7 +282,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
   }
 
   root.innerHTML = `
-    <div class="dashboard-shell is-pre-enter" data-thocci-enabled="${initialEnabledAttr}"${initialShellStyle}>
+    <div class="dashboard-shell is-pre-enter" data-thocci-enabled="${initialEnabledAttr}">
       <div class="resize-handle resize-handle--n" data-resize="North" aria-hidden="true"></div>
       <div class="resize-handle resize-handle--s" data-resize="South" aria-hidden="true"></div>
       <div class="resize-handle resize-handle--w" data-resize="West" aria-hidden="true"></div>
@@ -520,6 +517,16 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
   applyTheme();
 
   const dashboardShell = root.querySelector(".dashboard-shell");
+  if (layerPanelMode && dashboardShell) {
+    dashboardShell.style.left = `${layerRect.x}px`;
+    dashboardShell.style.top = `${layerRect.y}px`;
+    dashboardShell.style.width = `${layerRect.width}px`;
+    dashboardShell.style.height = `${layerRect.height}px`;
+    dashboardShell.style.setProperty("--shell-h", `${layerRect.height}px`);
+    for (const dragEl of root.querySelectorAll("[data-tauri-drag-region]")) {
+      dragEl.removeAttribute("data-tauri-drag-region");
+    }
+  }
   const sidebarContainer = root.querySelector("#sidebarContainer");
   const settingsPane = root.querySelector("#settingsPane");
   const soundpacksPane = root.querySelector("#soundpacksPane");
@@ -657,7 +664,11 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const doClose = () => {
       isClosingWindow = false;
-      void currentTauriWindow()?.close?.().catch(() => {});
+      if (isTauriRuntime()) {
+        void api.closeDashboard().catch(() => currentTauriWindow()?.close?.().catch(() => {}));
+      } else {
+        void currentTauriWindow()?.close?.().catch(() => {});
+      }
     };
     if (reducedMotion || !dashboardShell) {
       doClose();
@@ -697,6 +708,9 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
     if (!placement || !placement.layerShell) return;
     layerPanelMode = true;
     document.body.dataset.layerPanel = "true";
+    for (const dragEl of root.querySelectorAll("[data-tauri-drag-region]")) {
+      dragEl.removeAttribute("data-tauri-drag-region");
+    }
     layerRect = {
       x: Math.round(placement.x),
       y: Math.round(placement.y),
@@ -2575,6 +2589,16 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
       if (sidebarView === "soundpacks") {
         ev.preventDefault();
         setSidebarView("settings", { animate: true, manageFocus: false });
+        return;
+      }
+      if (typingGame) {
+        ev.preventDefault();
+        closeTypingChallenge();
+        return;
+      }
+      if (layerPanelMode) {
+        ev.preventDefault();
+        closeDashboardAnimated();
       }
     }
   }
@@ -2687,6 +2711,17 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
   // Apply already-loaded initial status/platform & trigger clean pop-in entrance
   renderStatus();
   playEntranceAnimation();
+
+  if (!layerPanelMode && isTauriRuntime()) {
+    void api
+      .getOverlayPlacement()
+      .then((placement) => {
+        if (placement?.layerShell) {
+          applyOverlayPlacement(placement);
+        }
+      })
+      .catch(() => {});
+  }
 
   // Check silently for signed updates once per app session (not on every idle reopen)
   if (isTauriRuntime() && bootstrap?.should_check_update !== false) {

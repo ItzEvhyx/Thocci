@@ -876,3 +876,50 @@ test("imported soundpack delete button is scoped to imported packs and deletion 
     }
   }
 });
+
+test("Wayland layer-shell panels avoid CSP-blocked inline styles, support Escape/direct close, and strip native drag regions", () => {
+  const indexHtml = fs.readFileSync(path.join(root, "ui", "index.html"), "utf8");
+  assert.equal(
+    /<style[\s>]/i.test(indexHtml),
+    false,
+    "ui/index.html must not contain an inline <style> tag (Tauri injects a sha256 hash into style-src that disables 'unsafe-inline')",
+  );
+
+  const tauriConf = JSON.parse(
+    fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8"),
+  );
+  assert.match(
+    tauriConf.app.security.csp,
+    /style-src-attr\s+'unsafe-inline'/,
+    "CSP must explicitly allow style-src-attr 'unsafe-inline'",
+  );
+
+  const dashboardSrc = fs.readFileSync(path.join(root, "ui", "src", "dashboard.js"), "utf8");
+  assert.match(
+    dashboardSrc,
+    /dashboardShell\.style\.left = `\$\{layerRect\.x\}px`/,
+    "dashboard must apply floating layer-shell geometry via CSSOM",
+  );
+  assert.match(
+    dashboardSrc,
+    /api\.closeDashboard\(\)/,
+    "dashboard close must invoke close_dashboard directly",
+  );
+  assert.match(
+    dashboardSrc,
+    /if \(layerPanelMode\)\s*\{\s*ev\.preventDefault\(\);\s*closeDashboardAnimated\(\);/,
+    "dashboard must dismiss layer-shell panel on Escape",
+  );
+
+  const onboardingSrc = fs.readFileSync(path.join(root, "ui", "src", "onboarding.js"), "utf8");
+  assert.match(
+    onboardingSrc,
+    /if \(layerPanelMode\)\s*\{\s*stripNativeDragRegions\(\);\s*applyLayerPanelRect\(\);/,
+    "onboarding must apply floating layer-shell geometry via CSSOM",
+  );
+  assert.match(
+    onboardingSrc,
+    /api\.closeDashboard\(\)/,
+    "onboarding close must invoke close_dashboard directly",
+  );
+});

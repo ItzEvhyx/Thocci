@@ -289,6 +289,7 @@ export const api = {
   completeOnboarding: () => call("complete_onboarding"),
   getPlatformInfo: () => call("get_platform_info"),
   openDashboard: (route = null) => call("open_dashboard", { route }),
+  closeDashboard: () => call("close_dashboard"),
   openQuickActions: () => call("open_quick_actions"),
   hideQuickActions: () => call("hide_quick_actions"),
   checkForUpdate: () => call("check_for_update"),
