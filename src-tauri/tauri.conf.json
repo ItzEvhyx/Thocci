@@ -11,23 +11,7 @@
   "app": {
     "withGlobalTauri": true,
     "macOSPrivateApi": false,
-    "windows": [
-      {
-        "label": "main",
-        "title": "Thocci",
-        "url": "index.html",
-        "width": 1160,
-        "height": 806,
-        "minWidth": 480,
-        "minHeight": 440,
-        "decorations": false,
-        "transparent": true,
-        "shadow": false,
-        "resizable": true,
-        "center": true,
-        "visible": false
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": "default-src 'self'; img-src 'self' data: asset: https://asset.localhost; style-src 'self' 'unsafe-inline'; style-src-attr 'unsafe-inline'; font-src 'self' data:; script-src 'self'"
     }

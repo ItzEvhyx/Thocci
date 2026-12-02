@@ -661,11 +661,26 @@ export async function mountSidebarTrinket(container, { initialAnimated = true } 
     }
   }
 
+  function onWindowFocus() {
+    scheduleBlink();
+  }
+
+  function onWindowBlur() {
+    clearBlink();
+    if (!controller.getState().hopping) {
+      face.dataset.expression = "open";
+    }
+  }
+
   document.addEventListener("visibilitychange", onVisibilityChange);
+  window.addEventListener("focus", onWindowFocus);
+  window.addEventListener("blur", onWindowBlur);
   reducedMotionQuery.addEventListener("change", onReducedMotionChange);
 
   applyFrame(controller.buildRestingFrame("open"));
-  scheduleBlink();
+  if (typeof document.hasFocus !== "function" || document.hasFocus()) {
+    scheduleBlink();
+  }
 
   return {
     reactToKeystroke,
@@ -679,6 +694,8 @@ export async function mountSidebarTrinket(container, { initialAnimated = true } 
       stopLoop();
       controller.clearMotionAndCadence();
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onWindowFocus);
+      window.removeEventListener("blur", onWindowBlur);
       reducedMotionQuery.removeEventListener("change", onReducedMotionChange);
     },
   };

@@ -72,6 +72,13 @@ pub fn is_active() -> bool {
     LAYER_SHELL_ACTIVE.load(Ordering::Acquire)
 }
 
+/// Eagerly probe Wayland `zwlr_layer_shell_v1` support during app setup so both
+/// Dashboard and `--quick-actions` cold starts know layer-shell is active before
+/// any window is mapped.
+pub fn init_runtime(app: &AppHandle<Wry>) -> bool {
+    gdk::Display::default().is_some_and(|display| ensure_runtime(app, &display))
+}
+
 /// Silence the harmless upstream GLib deprecation warning emitted by
 /// `libayatana-appindicator` when Tauri's tray-icon crate initializes on Linux.
 pub fn silence_ayatana_deprecation_warning() {

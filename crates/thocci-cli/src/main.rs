@@ -4,6 +4,8 @@
 
 mod guide;
 mod term;
+#[cfg(target_os = "linux")]
+mod tray;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -121,6 +123,17 @@ enum Command {
         owner_pid: Option<u32>,
     },
 
+    /// Internal: run the lightweight Linux system-tray host
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    Tray {
+        #[arg(long = "app-exe")]
+        app_exe: Option<PathBuf>,
+
+        #[arg(long = "app-pid")]
+        app_pid: Option<u32>,
+    },
+
     /// Direct soundpack switch shorthand (e.g. `thocci creamy`, `thocci Wooden Keyboard`)
     #[command(external_subcommand)]
     DirectPack(Vec<String>),
@@ -165,6 +178,14 @@ fn main() -> ExitCode {
             volume,
             owner_pid,
         } => cmd_daemon(pack, pack_id, volume, owner_pid),
+        #[cfg(target_os = "linux")]
+        Command::Tray { app_exe, app_pid } => match tray::run_tray(app_exe, app_pid) {
+            Ok(()) => 0,
+            Err(err) => {
+                eprintln!("error: {err}");
+                1
+            }
+        },
     };
 
     ExitCode::from(code)
@@ -218,6 +239,8 @@ fn cmd_on(pack: Option<PathBuf>, volume: Option<i64>, color: bool) -> u8 {
         },
     ) {
         Ok(status) => {
+            #[cfg(target_os = "linux")]
+            tray::notify_tray_status(true);
             let pid = status.pid.unwrap_or(0);
             if color {
                 println!(
@@ -246,6 +269,8 @@ fn cmd_on(pack: Option<PathBuf>, volume: Option<i64>, color: bool) -> u8 {
 fn cmd_off(color: bool) -> u8 {
     match client::stop() {
         Ok(true) => {
+            #[cfg(target_os = "linux")]
+            tray::notify_tray_status(false);
             if color {
                 println!("{}○ off{}", term::DIM, term::RESET);
             } else {
@@ -433,6 +458,8 @@ fn cmd_uninstall(yes: bool, color: bool) -> u8 {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    tray::stop_external_tray();
     let _ = client::stop();
 
     let state = paths::state_dir();

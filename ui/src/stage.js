@@ -874,6 +874,7 @@ export async function mountMascotStage(
   let previousFrame = 0;
   let destroyed = false;
   let paused = false;
+  let windowFocused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
   let renderedSpeechSeq = 0;
   let bubbleHalf = 0;
   let bubbleHeight = 0;
@@ -1039,7 +1040,7 @@ export async function mountMascotStage(
       previousFrame = 0;
       return;
     }
-    const dt = clamp((stamp - (previousFrame || stamp - 16)) / 1000, 0.001, 0.075);
+    const dt = clamp((stamp - (previousFrame || stamp - 16)) / 1000, 0.001, 0.125);
     previousFrame = stamp;
     const pose = controller.step(dt);
 
@@ -1053,7 +1054,9 @@ export async function mountMascotStage(
 
     // Once fully settled asleep on the pillow, keep Ink's SVG bitmap completely
     // frozen (zero SVG re-rasterization!) and apply the tiny breathing scaleY +
-    // Z drift via GPU-composited CSS transforms at a calm ~15 fps (66 ms).
+    // Z drift via GPU-composited CSS transforms at a calm ~10 fps (100 ms).
+    // When the dashboard window is unfocused, park the sleep loop at 0% CPU/GPU
+    // until focus returns or a keystroke wakes Ink.
     if (isSettledSleep(pose, snap)) {
       const breathRatio = pose.scaleY / (0.94 * 0.94);
       svg.style.transform = `translate3d(0, 0, 0) scaleY(${breathRatio.toFixed(4)})`;
@@ -1068,12 +1071,16 @@ export async function mountMascotStage(
         marks[i].style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0) scale(${m.scale.toFixed(3)})`;
         marks[i].style.opacity = m.opacity.toFixed(3);
       }
+      if (!windowFocused) {
+        previousFrame = 0;
+        return;
+      }
       sleepTimerId = setTimeout(() => {
         sleepTimerId = 0;
-        if (!destroyed && !rafId) {
+        if (!destroyed && !rafId && windowFocused) {
           rafId = requestAnimationFrame(frame);
         }
-      }, 66);
+      }, 100);
       return;
     }
 
@@ -1186,10 +1193,26 @@ export async function mountMascotStage(
     }
   }
 
+  function onWindowFocus() {
+    windowFocused = true;
+    startLoop();
+  }
+
+  function onWindowBlur() {
+    windowFocused = false;
+    if (sleepTimerId) {
+      clearTimeout(sleepTimerId);
+      sleepTimerId = 0;
+      previousFrame = 0;
+    }
+  }
+
   const resizeObserver =
     typeof ResizeObserver === "function" ? new ResizeObserver(measureStage) : null;
   resizeObserver?.observe(svg);
   document.addEventListener("visibilitychange", onVisibilityChange);
+  window.addEventListener("focus", onWindowFocus);
+  window.addEventListener("blur", onWindowBlur);
   reducedMotionQuery.addEventListener("change", onReducedMotionChange);
 
   measureStage();
@@ -1209,6 +1232,8 @@ export async function mountMascotStage(
       stopLoop();
       resizeObserver?.disconnect();
       document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("focus", onWindowFocus);
+      window.removeEventListener("blur", onWindowBlur);
       reducedMotionQuery.removeEventListener("change", onReducedMotionChange);
     },
   };

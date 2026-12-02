@@ -659,8 +659,138 @@ fn spawn_linux_appearance_watcher(app: AppHandle<Wry>, initial: TraySurfaceAppea
 }
 
 #[cfg(target_os = "linux")]
+fn send_external_tray_ipc(command: &str) -> Option<String> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let sock = thocci_core::paths::tray_sock_file();
+    if !sock.exists() {
+        return None;
+    }
+    let mut stream = UnixStream::connect(&sock).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    stream.write_all(command.as_bytes()).ok()?;
+    stream.write_all(b"\n").ok()?;
+    let _ = stream.flush();
+
+    let mut reader = BufReader::new(stream);
+    let mut reply = String::new();
+    reader.read_line(&mut reply).ok()?;
+    Some(reply.trim().to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn parse_external_tray_ok(reply: &str) -> Option<(u32, String)> {
+    let rest = reply.strip_prefix("OK ")?;
+    let mut pid = None;
+    let mut version = None;
+    for tok in rest.split_whitespace() {
+        if let Some(p) = tok.strip_prefix("pid=") {
+            pid = p.parse::<u32>().ok().filter(|&v| v > 0);
+        } else if let Some(v) = tok.strip_prefix("version=") {
+            version = Some(v.to_owned());
+        }
+    }
+    Some((pid?, version?))
+}
+
+/// If a version-matched external `thocci tray` host is already running, return
+/// its PID so desktop startup reconciles cleanly without killing its daemon.
+#[cfg(target_os = "linux")]
+pub fn probe_external_tray_pid() -> Option<u32> {
+    let reply = send_external_tray_ipc("ping")?;
+    let (pid, version) = parse_external_tray_ok(&reply)?;
+    if version == thocci_core::VERSION && thocci_core::process::pid_is_running(pid) {
+        Some(pid)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_ensure_external_tray(initial_running: bool) -> Option<u32> {
+    let cli_exe = crate::resolve_sibling_cli_exe()?;
+    let app_exe = crate::current_app_exe()?;
+    let app_pid = std::process::id();
+    let status_cmd = if initial_running {
+        "status on"
+    } else {
+        "status off"
+    };
+
+    if let Some(reply) = send_external_tray_ipc("ping") {
+        if let Some((pid, version)) = parse_external_tray_ok(&reply) {
+            if version == thocci_core::VERSION && thocci_core::process::pid_is_running(pid) {
+                let reg_cmd = format!("register {app_pid} {}", app_exe.display());
+                let _ = send_external_tray_ipc(&reg_cmd);
+                let _ = send_external_tray_ipc(status_cmd);
+                return Some(pid);
+            }
+            // Outdated external tray from an older version — ask it to quit cleanly.
+            let _ = send_external_tray_ipc("quit");
+            for _ in 0..25 {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                if !thocci_core::process::pid_is_running(pid) {
+                    break;
+                }
+            }
+        }
+    }
+
+    let _ = thocci_core::paths::ensure_state_dir();
+    let args = vec![
+        "tray".to_owned(),
+        "--app-exe".to_owned(),
+        app_exe.to_string_lossy().into_owned(),
+        "--app-pid".to_owned(),
+        app_pid.to_string(),
+    ];
+    let log_path = thocci_core::paths::log_file();
+    let mut child = thocci_core::process::spawn_detached(&cli_exe, &args, &log_path).ok()?;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2200);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        if let Ok(Some(_)) = child.try_wait() {
+            return None;
+        }
+        if let Some(reply) = send_external_tray_ipc("ping") {
+            if let Some((pid, version)) = parse_external_tray_ok(&reply) {
+                if version == thocci_core::VERSION && thocci_core::process::pid_is_running(pid) {
+                    let _ = send_external_tray_ipc(status_cmd);
+                    let _ = std::thread::Builder::new()
+                        .name("thocci-ext-tray-reap".to_owned())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
+                    return Some(pid);
+                }
+            }
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    None
+}
+
+#[cfg(target_os = "linux")]
 pub async fn setup_tray_async(app: &AppHandle<Wry>, initial_running: bool) -> bool {
     use ksni::TrayMethods;
+
+    // Prefer the lightweight pure-Rust `thocci tray` helper (zero GTK/WebKit)
+    // so `thocci-app` can exit completely when idle, reclaiming ~260 MB RAM.
+    if let Ok(Some(ext_pid)) =
+        tauri::async_runtime::spawn_blocking(move || try_ensure_external_tray(initial_running))
+            .await
+    {
+        app.state::<AppState>()
+            .external_tray_pid
+            .store(ext_pid, Ordering::Release);
+        return true;
+    }
 
     let initial_surface = detect_linux_tray_appearance(None).await;
     let tray = LinuxTray {
@@ -696,7 +826,7 @@ pub fn setup_tray(app: &AppHandle<Wry>, initial_running: bool) -> bool {
         let ok = setup_tray_async(&app_clone, initial_running).await;
         let _ = tx.send(ok);
     });
-    rx.recv_timeout(std::time::Duration::from_millis(1500))
+    rx.recv_timeout(std::time::Duration::from_millis(3000))
         .unwrap_or(false)
 }
 
@@ -822,6 +952,17 @@ pub fn setup_tray(app: &AppHandle<Wry>, initial_running: bool) -> bool {
 pub fn refresh_tray_status(app: &AppHandle<Wry>, running: bool) {
     #[cfg(target_os = "linux")]
     {
+        let ext_pid = app
+            .state::<AppState>()
+            .external_tray_pid
+            .load(Ordering::Acquire);
+        if ext_pid > 0 {
+            let cmd = if running { "status on" } else { "status off" };
+            tauri::async_runtime::spawn_blocking(move || {
+                let _ = send_external_tray_ipc(cmd);
+            });
+            return;
+        }
         let handle = app
             .state::<AppState>()
             .linux_tray_handle
@@ -865,8 +1006,15 @@ pub fn refresh_tray_status(app: &AppHandle<Wry>, running: bool) {
 pub async fn shutdown_tray(app: &AppHandle<Wry>) {
     #[cfg(target_os = "linux")]
     {
-        let handle = app
-            .state::<AppState>()
+        let state = app.state::<AppState>();
+        let ext_pid = state.external_tray_pid.swap(0, Ordering::AcqRel);
+        if ext_pid > 0 && !state.exiting_to_tray.load(Ordering::Acquire) {
+            let _ = tauri::async_runtime::spawn_blocking(|| {
+                let _ = send_external_tray_ipc("quit");
+            })
+            .await;
+        }
+        let handle = state
             .linux_tray_handle
             .lock()
             .unwrap_or_else(|e| e.into_inner())

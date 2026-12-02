@@ -84,6 +84,16 @@ pub fn log_file() -> PathBuf {
     state_dir().join("thocci.log")
 }
 
+#[cfg(target_os = "linux")]
+pub fn tray_pid_file() -> PathBuf {
+    state_dir().join("tray.pid")
+}
+
+#[cfg(target_os = "linux")]
+pub fn tray_sock_file() -> PathBuf {
+    state_dir().join("tray.sock")
+}
+
 pub fn soundpacks_dir() -> PathBuf {
     state_dir().join("soundpacks")
 }

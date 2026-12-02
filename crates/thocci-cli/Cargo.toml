@@ -15,5 +15,12 @@ path = "src/main.rs"
 thocci-core = { path = "../thocci-core" }
 clap = { version = "4.5", features = ["derive"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["rt", "net", "sync", "time", "io-util", "signal"] }
+png = "0.18"
+
 [target.'cfg(windows)'.dependencies]
 enable-ansi-support = "0.2"
