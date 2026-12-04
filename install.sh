@@ -6,7 +6,7 @@
 set -euo pipefail
 
 REPO="ItzEvhyx/Thocci"
-FALLBACK_VERSION="v1.0.0"
+FALLBACK_VERSION="v1.1.7"
 INSTALL_DIR="${HOME}/.local/bin"
 BIN_NAME="thocci"
 DESKTOP_BIN_NAME="thocci-app"
@@ -179,6 +179,12 @@ if [ "${CLI_ONLY}" != "1" ]; then
             mkdir -p "${HOME}/Applications"
         fi
 
+        # Gracefully quit any running Thocci app before replacing the bundle.
+        osascript -e 'tell application "Thocci" to quit' >/dev/null 2>&1 || true
+        if [ -x "${TARGET_PATH}" ]; then
+            "${TARGET_PATH}" off >/dev/null 2>&1 || true
+        fi
+
         if [ -n "${SCRIPT_DIR}" ] && [ -d "${SCRIPT_DIR}/target/release/bundle/macos/Thocci.app" ]; then
             echo "Installing macOS app from local bundle..."
             rm -rf "${MAC_APP_DEST}"
@@ -212,6 +218,10 @@ if [ "${CLI_ONLY}" != "1" ]; then
                     DESKTOP_LAUNCH_TARGET="${MAC_APP_DEST}"
                 fi
             fi
+        fi
+
+        if [ -n "${DESKTOP_LAUNCH_TARGET}" ] && [ -d "${DESKTOP_LAUNCH_TARGET}" ]; then
+            /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "${DESKTOP_LAUNCH_TARGET}" >/dev/null 2>&1 || true
         fi
     else
         # Linux desktop binary + XDG desktop launcher + ESC icons
@@ -262,6 +272,9 @@ echo ""
 echo "✓ thocci CLI was successfully installed to ${TARGET_PATH}!"
 if [ -n "${DESKTOP_LAUNCH_TARGET}" ]; then
     echo "✓ Thocci Desktop app was installed to ${DESKTOP_LAUNCH_TARGET}!"
+    if [ "${OS}" = "Darwin" ]; then
+        echo "  Uninstall anytime via Setup guide -> Uninstall Thocci, or quit Thocci and drag it from Applications to the Trash."
+    fi
 fi
 echo ""
 

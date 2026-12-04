@@ -9,6 +9,7 @@
   <a href="https://trythocci.app/">Website &amp; live demo</a> ·
   <a href="#desktop-app">Desktop app</a> ·
   <a href="#installation">Install</a> ·
+  <a href="#uninstalling">Uninstall</a> ·
   <a href="#permissions">Permissions</a> ·
   <a href="#terminal-guide">Terminal guide</a>
 </p>
@@ -58,7 +59,7 @@ Direct downloads always point to the latest release — ready to run without ope
 
 | Platform | Direct download | Notes |
 | --- | --- | --- |
-| **Windows** (x64) | [**Thocci-Setup-x64.exe**](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-Setup-x64.exe) | Per-user installer (no admin prompt required). Adds a Start Menu shortcut and uninstaller. |
+| **Windows** (x64) | [**Thocci-Setup-x64.exe**](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-Setup-x64.exe) | Per-user installer (no admin prompt required). Adds a Start Menu shortcut and registers Thocci in Windows Settings (**Installed apps**) and **Control Panel**. |
 | **macOS** (Apple Silicon & Intel) | [**Thocci-macOS.dmg**](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-macOS.dmg) | Universal `.dmg` (or download [Apple Silicon](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-macOS-AppleSilicon.dmg) / [Intel](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-macOS-Intel.dmg)). Drag **Thocci** to Applications. See [macOS troubleshooting](#macos-troubleshooting) if Gatekeeper blocks first launch. |
 | **Linux** (Debian / Ubuntu) | [**Thocci-Linux-x64.deb**](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-Linux-x64.deb) · [**Thocci-Linux-arm64.deb**](https://github.com/ItzEvhyx/Thocci/releases/latest/download/Thocci-Linux-arm64.deb) | Other distros (Arch, Fedora, NixOS, etc.) can use the one-line terminal installer below. |
 
@@ -75,7 +76,7 @@ Invoke-WebRequest -Uri https://raw.githubusercontent.com/ItzEvhyx/Thocci/main/in
 .\install-thocci.ps1
 ```
 
-The installer puts the binaries in `%USERPROFILE%\.local\bin`, adds that folder to your user `PATH`, and creates a **Thocci** Start menu shortcut. Open a new PowerShell window if the `thocci` command is missing.
+The installer puts the binaries in `%USERPROFILE%\.local\bin`, adds that folder to your user `PATH`, creates a **Thocci** Start menu shortcut, and registers **Thocci** in Windows Settings (**Installed apps**) and **Control Panel** so you can uninstall it without PowerShell. Open a new PowerShell window if the `thocci` command is missing.
 
 #### macOS · Apple silicon and Intel
 
@@ -123,6 +124,16 @@ npm run dev
 ```
 
 Use `npm run build` to create local desktop bundles under `target/release/bundle/`. For a CLI-only build, run `cargo install --path crates/thocci-cli --locked` from the repository root.
+
+## Uninstalling
+
+No terminal is required on Windows or macOS. You can also open **Setup guide → Uninstalling Thocci → Uninstall Thocci…** inside the desktop app on any platform for one-click removal.
+
+- **Windows:** Open **Settings → Apps → Installed apps** (or **Control Panel → Programs and Features**), select **Thocci**, and click **Uninstall**. Works whether you installed via `Thocci-Setup-x64.exe`, `.msi`, `install.ps1`, or the portable archive.
+- **macOS:**
+  - **One-click (cleans up settings too):** Open Thocci → **Setup guide** → **Uninstall Thocci…**.
+  - **Standard macOS way:** Quit Thocci first (`Cmd + Q` or menu bar icon → **Quit Thocci**), then open **Finder → Applications** and drag **Thocci** to the **Trash** (or delete it from **System Settings → General → Storage → Applications**).
+- **Linux:** For `.deb` installs, remove Thocci from your Software Center or run `sudo apt remove thocci`. For `install.sh` installs, use **Setup guide → Uninstall Thocci…** or run `thocci uninstall`.
 
 ## Permissions
 

@@ -24,14 +24,16 @@ import { mountMascotStage } from "./stage.js";
 import { mountTypingGame } from "./typing-game.js";
 
 export const APP_RELEASE_NOTES = {
-  version: "1.1.6",
-  previousVersion: "1.1.5",
+  version: "1.1.7",
+  previousVersion: "1.1.6",
   added: [
-    "macOS-only troubleshooting section in Setup guide covering Gatekeeper “unverified developer” bypass (System Settings → Privacy & Security → Open Anyway, no Terminal required) and manual Input Monitoring setup when the permission popup is closed.",
+    "Windows Control Panel (Programs and Features) and Installed apps registration for every Windows installation method, including PowerShell script and portable installs, plus NSIS uninstaller hooks that cleanly stop the background sound engine and purge local state when deleting app data.",
+    "One-click Uninstall Thocci flow inside Setup guide (with confirmation modal and optional option to keep settings/soundpacks) on Windows, macOS, and user-space Linux installs — no terminal required.",
+    "Platform-specific Uninstalling Thocci guides in Setup guide and README covering Windows Control Panel / Installed apps and macOS Finder -> Applications -> Trash & System Settings -> Storage -> Applications.",
   ],
   changed: [
-    "Setup guide now loads platform info immediately on first open so OS-specific permissions and troubleshooting display right away.",
-    "Expanded macOS Input Monitoring instructions to cover adding Thocci manually via + and refreshing stale entries after updates.",
+    "thocci uninstall CLI now cleans up desktop binaries, shortcuts, app launcher entries, caches, and Windows Control Panel registration alongside state files.",
+    "Optimized Linux background tray memory/idle CPU usage and fixed Wayland layer-shell overlay sizing, click-through, and closing.",
   ],
   removed: [],
 };
@@ -44,7 +46,7 @@ export const DEVELOPER_CREDITS = {
 };
 
 export function renderSetupGuideReleaseSection(appVersion, releaseNotes = APP_RELEASE_NOTES) {
-  const currentVersion = String(appVersion || releaseNotes.version || "1.1.6").replace(/^v/i, "");
+  const currentVersion = String(appVersion || releaseNotes.version || "1.1.7").replace(/^v/i, "");
   const prevVersion = String(releaseNotes.previousVersion || "").replace(/^v/i, "");
   const groups = [
     { key: "added", label: "Added", items: releaseNotes.added || [] },
@@ -104,6 +106,50 @@ export function renderSetupGuideMacosTroubleshootingSection(os, daemonExe = "") 
         <li>If an older <strong>Thocci</strong> entry is already on after an update but still silent, select it, click <strong>−</strong> to remove it, then add <strong>Thocci.app</strong> back with <strong>+</strong>.</li>
         <li>Click <strong>Quit Thocci</strong> below (or press <strong>Cmd+Q</strong>), reopen Thocci, and turn on <strong>Enable Thocci</strong>.</li>
       </ol>
+    </section>
+  `;
+}
+
+export function renderSetupGuideUninstallSection(info) {
+  const os = String(info?.os || "").toLowerCase();
+  const uninstall = info?.uninstall;
+  const fallbackSteps =
+    os === "windows"
+      ? [
+          "Open Windows Settings -> Apps -> Installed apps (or Control Panel -> Programs and Features).",
+          "Select Thocci and click Uninstall — no terminal required.",
+        ]
+      : os === "macos"
+        ? [
+            "Quit Thocci first (Cmd+Q or menu bar icon -> Quit Thocci).",
+            "Open Finder -> Applications and drag Thocci to the Trash (or delete it from System Settings -> General -> Storage -> Applications).",
+          ]
+        : [
+            "Run `thocci uninstall` in your terminal, or remove Thocci from your Software Center (`sudo apt remove thocci` for .deb installs).",
+          ];
+
+  const steps =
+    Array.isArray(uninstall?.manual_steps) && uninstall.manual_steps.length > 0
+      ? uninstall.manual_steps
+      : fallbackSteps;
+  const supported = Boolean(uninstall?.supported);
+  const note = !supported && uninstall?.summary ? uninstall.summary : "";
+
+  return `
+    <section class="guide-section guide-uninstall-section" aria-label="Uninstalling Thocci">
+      <h3>Uninstalling Thocci</h3>
+      <ul>
+        ${steps.map((step) => `<li>${escapeHtml(step)}</li>`).join("")}
+      </ul>
+      ${
+        supported
+          ? `<div class="guide-uninstall-actions">
+               <button id="guideUninstallBtn" type="button" class="btn-danger-ghost">Uninstall Thocci…</button>
+             </div>`
+          : note
+            ? `<p class="guide-uninstall-note">${escapeHtml(note)}</p>`
+            : ""
+      }
     </section>
   `;
 }
@@ -509,6 +555,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
       </main>
       <div id="setupGuideModal" class="modal-backdrop" hidden></div>
       <div id="deletePackModal" class="modal-backdrop" hidden></div>
+      <div id="uninstallModal" class="modal-backdrop" hidden></div>
       <div id="fileDialogScrim" class="file-dialog-scrim" aria-hidden="true" hidden></div>
       <div id="pinFeedback" class="pin-feedback" role="status" aria-live="polite" hidden></div>
     </div>
@@ -560,11 +607,12 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
   const workspaceInner = root.querySelector(".workspace-inner");
   const setupGuideModal = root.querySelector("#setupGuideModal");
   const deletePackModal = root.querySelector("#deletePackModal");
+  const uninstallModal = root.querySelector("#uninstallModal");
   const fileDialogScrim = root.querySelector("#fileDialogScrim");
   const pinFeedback = root.querySelector("#pinFeedback");
 
   function isAnyModalOpen() {
-    return !setupGuideModal.hidden || !deletePackModal.hidden;
+    return !setupGuideModal.hidden || !deletePackModal.hidden || !uninstallModal.hidden;
   }
 
   // Prevent pointer clicks on buttons / switches / sliders from leaving sticky DOM
@@ -2228,6 +2276,8 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
 
           ${renderSetupGuideMacosTroubleshootingSection(info.os, info.daemon_exe)}
 
+          ${renderSetupGuideUninstallSection(info)}
+
           ${renderSetupGuideCreditsSection()}
         </div>
         <footer class="modal-footer">
@@ -2248,6 +2298,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
     const updateBtn = setupGuideModal.querySelector("#guideUpdateBtn");
     const quickActionsBtn = setupGuideModal.querySelector("#guideQuickActionsBtn");
     const quitBtn = setupGuideModal.querySelector("#guideQuitBtn");
+    const uninstallBtn = setupGuideModal.querySelector("#guideUninstallBtn");
     const winWInput = setupGuideModal.querySelector("#guideWinW");
     const winHInput = setupGuideModal.querySelector("#guideWinH");
     const sizeApplyBtn = setupGuideModal.querySelector("#guideSizeApply");
@@ -2304,6 +2355,9 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
     });
     quitBtn.addEventListener("click", () => {
       void api.quitApp().catch(() => {});
+    });
+    uninstallBtn?.addEventListener("click", (ev) => {
+      openUninstallModal(info, { focusCancel: ev.detail === 0 });
     });
 
     setupGuideModal.querySelectorAll(".guide-credit-link").forEach((link) => {
@@ -2566,9 +2620,156 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
     }
   });
 
+  // ── Uninstall Thocci Confirmation Modal ──────────────────────────────────
+  let isUninstalling = false;
+  let uninstallModalOpenedByKeyboard = false;
+  let uninstallModalAnimTimer = null;
+  let isClosingUninstallModal = false;
+
+  function openUninstallModal(info, { focusCancel = false } = {}) {
+    if (isUninstalling || !info?.uninstall?.supported) return;
+
+    uninstallModalOpenedByKeyboard = Boolean(focusCancel);
+    isClosingUninstallModal = false;
+    if (uninstallModalAnimTimer) {
+      clearTimeout(uninstallModalAnimTimer);
+      uninstallModalAnimTimer = null;
+    }
+
+    const summary =
+      info.uninstall.summary ||
+      "Thocci will stop its background sound engine and remove itself from this device.";
+    const showDataToggle = info.uninstall.method !== "msi";
+
+    uninstallModal.classList.remove("is-closing", "is-entering");
+    uninstallModal.hidden = false;
+    uninstallModal.innerHTML = `
+      <div class="modal-card modal-card--compact" role="dialog" aria-modal="true" aria-labelledby="uninstallHeading">
+        <header class="modal-header">
+          <h2 id="uninstallHeading" class="modal-title modal-title--compact">Uninstall Thocci?</h2>
+          <button id="uninstallModalCloseTop" type="button" class="modal-close" aria-label="Cancel uninstalling Thocci">×</button>
+        </header>
+        <div class="modal-body modal-body--compact">
+          <p class="delete-modal-copy">${escapeHtml(summary)}</p>
+          ${
+            showDataToggle
+              ? `<label class="uninstall-checkbox-row" for="uninstallRemoveDataCheck">
+                   <input id="uninstallRemoveDataCheck" type="checkbox" checked />
+                   <span>Also remove my settings and imported WAV soundpacks</span>
+                 </label>`
+              : ""
+          }
+        </div>
+        <footer class="modal-footer modal-footer--end">
+          <button id="uninstallModalCancelBtn" type="button" class="btn-secondary">Cancel</button>
+          <button id="uninstallModalConfirmBtn" type="button" class="btn-danger">Uninstall Thocci</button>
+        </footer>
+      </div>
+    `;
+
+    const closeTopBtn = uninstallModal.querySelector("#uninstallModalCloseTop");
+    const cancelBtn = uninstallModal.querySelector("#uninstallModalCancelBtn");
+    const confirmBtn = uninstallModal.querySelector("#uninstallModalConfirmBtn");
+    const removeDataCheck = uninstallModal.querySelector("#uninstallRemoveDataCheck");
+
+    closeTopBtn?.addEventListener("click", (ev) => {
+      if (!isUninstalling) closeUninstallModal({ restoreFocus: ev.detail === 0 });
+    });
+    cancelBtn?.addEventListener("click", (ev) => {
+      if (!isUninstalling) closeUninstallModal({ restoreFocus: ev.detail === 0 });
+    });
+    confirmBtn?.addEventListener("click", () => {
+      const keepData = removeDataCheck ? !removeDataCheck.checked : false;
+      void confirmUninstallApp({ keepData, closeTopBtn, cancelBtn, confirmBtn });
+    });
+
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!reducedMotion) {
+      void uninstallModal.offsetWidth;
+      uninstallModal.classList.add("is-entering");
+      uninstallModalAnimTimer = setTimeout(() => {
+        uninstallModal.classList.remove("is-entering");
+        uninstallModalAnimTimer = null;
+      }, 380);
+    }
+
+    if (focusCancel) {
+      cancelBtn?.focus({ preventScroll: true });
+    } else {
+      blurActiveElement(null);
+    }
+  }
+
+  function closeUninstallModal({ restoreFocus = false } = {}) {
+    if (uninstallModal.hidden || isClosingUninstallModal) return;
+    if (uninstallModalAnimTimer) {
+      clearTimeout(uninstallModalAnimTimer);
+      uninstallModalAnimTimer = null;
+    }
+
+    const finalizeClose = () => {
+      isClosingUninstallModal = false;
+      uninstallModal.classList.remove("is-entering", "is-closing");
+      uninstallModal.hidden = true;
+      uninstallModal.innerHTML = "";
+      if (restoreFocus && !setupGuideModal.hidden) {
+        setupGuideModal.querySelector("#guideUninstallBtn")?.focus?.({ preventScroll: true });
+      } else {
+        blurActiveElement(null);
+      }
+    };
+
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reducedMotion) {
+      finalizeClose();
+      return;
+    }
+
+    isClosingUninstallModal = true;
+    uninstallModal.classList.remove("is-entering");
+    void uninstallModal.offsetWidth;
+    uninstallModal.classList.add("is-closing");
+    uninstallModalAnimTimer = setTimeout(() => {
+      uninstallModalAnimTimer = null;
+      finalizeClose();
+    }, 175);
+  }
+
+  async function confirmUninstallApp({ keepData, closeTopBtn, cancelBtn, confirmBtn }) {
+    if (isUninstalling) return;
+    isUninstalling = true;
+    if (closeTopBtn) closeTopBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
+    if (confirmBtn) {
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = "Uninstalling…";
+    }
+    try {
+      await api.uninstallApp(Boolean(keepData));
+    } catch (err) {
+      isUninstalling = false;
+      closeUninstallModal({ restoreFocus: uninstallModalOpenedByKeyboard });
+      closeSetupGuide({ restoreFocus: false });
+      setBanner("error", `Could not uninstall Thocci: ${String(err)}`);
+    }
+  }
+
+  uninstallModal.addEventListener("click", (ev) => {
+    if (ev.target === uninstallModal && !isUninstalling) {
+      closeUninstallModal({ restoreFocus: false });
+    }
+  });
+
   // Global keyboard shortcuts (Escape closes modal or Soundpacks sidebar)
   function handleDashboardKeyDown(ev) {
     if (ev.key === "Escape") {
+      if (!uninstallModal.hidden) {
+        ev.preventDefault();
+        if (!isUninstalling) {
+          closeUninstallModal({ restoreFocus: uninstallModalOpenedByKeyboard });
+        }
+        return;
+      }
       if (!deletePackModal.hidden) {
         ev.preventDefault();
         if (!isDeletingPack) {
@@ -2737,6 +2938,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
       if (closeAnimTimer) clearTimeout(closeAnimTimer);
       if (modalAnimTimer) clearTimeout(modalAnimTimer);
       if (deleteModalAnimTimer) clearTimeout(deleteModalAnimTimer);
+      if (uninstallModalAnimTimer) clearTimeout(uninstallModalAnimTimer);
       if (stageSwapTimer) clearTimeout(stageSwapTimer);
       if (updateCheckTimer) clearTimeout(updateCheckTimer);
       if (pinFeedbackTimer) clearTimeout(pinFeedbackTimer);

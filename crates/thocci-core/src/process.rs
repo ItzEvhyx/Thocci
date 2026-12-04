@@ -41,6 +41,19 @@ pub fn spawn_detached(exe: &Path, args: &[String], log_path: &Path) -> Result<Ch
         .map_err(|err| Error::new(format!("Failed to start {}: {err}", exe.display())))
 }
 
+/// Spawn a detached background child with stdin/stdout/stderr redirected to null.
+pub fn spawn_detached_null(exe: &Path, args: &[String]) -> Result<Child> {
+    let mut cmd = Command::new(exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    configure_detached(&mut cmd);
+    cmd.spawn()
+        .map_err(|err| Error::new(format!("Failed to start {}: {err}", exe.display())))
+}
+
 #[cfg(unix)]
 fn platform_pid_is_running(pid: u32) -> bool {
     // SAFETY: `kill(pid, 0)` only checks process existence and sends no signal.

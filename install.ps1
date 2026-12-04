@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = "Stop"
 
 $Repo = "ItzEvhyx/Thocci"
-$FallbackVersion = "v1.0.0"
+$FallbackVersion = "v1.1.7"
 $InstallDir = "$env:USERPROFILE\.local\bin"
 $ExePath = "$InstallDir\thocci.exe"
 $DesktopExePath = "$InstallDir\thocci-app.exe"
@@ -70,6 +70,107 @@ function Create-StartMenuShortcut {
         # Shortcut creation is optional; do not fail installation.
     }
 }
+
+function Stop-RunningThocci {
+    try {
+        if (Test-Path $ExePath) {
+            & $ExePath off 2>$null | Out-Null
+        }
+        if (Test-Path $DesktopExePath) {
+            Start-Process -FilePath $DesktopExePath -ArgumentList "--quit" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+        }
+        Start-Sleep -Milliseconds 250
+        Get-Process -Name "thocci-app","thocci" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    } catch {
+        # Best-effort stop before replacing binaries.
+    }
+}
+
+function Get-InstalledVersion {
+    param([string]$CliPath)
+    $Rel = Get-LatestRelease
+    if ($Rel -and $Rel.tag_name) {
+        $Tag = $Rel.tag_name.ToString().Trim()
+        if ($Tag.StartsWith("v")) { $Tag = $Tag.Substring(1) }
+        if ($Tag) { return $Tag }
+    }
+    if (Test-Path $CliPath) {
+        try {
+            $Out = (& $CliPath --version 2>$null | Select-Object -First 1)
+            if ($Out -and ($Out -match '([0-9]+\.[0-9]+\.[0-9]+)')) {
+                return $Matches[1]
+            }
+        } catch {
+            # Fall through to fallback version.
+        }
+    }
+    return $FallbackVersion.TrimStart("v")
+}
+
+function Register-WindowsUninstallEntry {
+    param(
+        [string]$Version,
+        [bool]$HasDesktop
+    )
+    try {
+        # Do not create a duplicate Control Panel entry if the official NSIS installer
+        # is already registered and present on disk.
+        $NsisKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Thocci"
+        if (Test-Path $NsisKey) {
+            $NsisUninst = (Get-ItemProperty -Path $NsisKey -Name "UninstallString" -ErrorAction SilentlyContinue).UninstallString
+            if ($NsisUninst) {
+                $CleanPath = $NsisUninst.Trim()
+                if ($CleanPath.StartsWith('"')) {
+                    $EndQuote = $CleanPath.IndexOf('"', 1)
+                    if ($EndQuote -gt 1) { $CleanPath = $CleanPath.Substring(1, $EndQuote - 1) }
+                }
+                if ($CleanPath -and (Test-Path $CleanPath)) {
+                    return
+                }
+            }
+        }
+
+        $RegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Thocci-Local"
+        if (-not (Test-Path $RegPath)) {
+            New-Item -Path $RegPath -Force | Out-Null
+        }
+
+        $PrimaryExe = if ($HasDesktop -and (Test-Path $DesktopExePath)) { $DesktopExePath } else { $ExePath }
+        $UninstCmd = if ($HasDesktop -and (Test-Path $DesktopExePath)) {
+            "`"$DesktopExePath`" --uninstall"
+        } else {
+            "`"$ExePath`" uninstall"
+        }
+        $QuietUninstCmd = if ($HasDesktop -and (Test-Path $DesktopExePath)) {
+            "`"$DesktopExePath`" --uninstall --yes"
+        } else {
+            "`"$ExePath`" uninstall --yes"
+        }
+
+        $TotalBytes = 0L
+        if (Test-Path $ExePath) { $TotalBytes += (Get-Item $ExePath).Length }
+        if ($HasDesktop -and (Test-Path $DesktopExePath)) { $TotalBytes += (Get-Item $DesktopExePath).Length }
+        $EstimatedKb = [int][Math]::Max(1024, [Math]::Ceiling($TotalBytes / 1024.0))
+
+        Set-ItemProperty -Path $RegPath -Name "DisplayName" -Value "Thocci" -Type String
+        Set-ItemProperty -Path $RegPath -Name "DisplayVersion" -Value $Version -Type String
+        Set-ItemProperty -Path $RegPath -Name "Publisher" -Value "ItzEvhyx" -Type String
+        Set-ItemProperty -Path $RegPath -Name "DisplayIcon" -Value "`"$PrimaryExe`",0" -Type String
+        Set-ItemProperty -Path $RegPath -Name "InstallLocation" -Value $InstallDir -Type String
+        Set-ItemProperty -Path $RegPath -Name "InstallDate" -Value (Get-Date -Format "yyyyMMdd") -Type String
+        Set-ItemProperty -Path $RegPath -Name "URLInfoAbout" -Value "https://trythocci.app" -Type String
+        Set-ItemProperty -Path $RegPath -Name "HelpLink" -Value "https://github.com/ItzEvhyx/Thocci" -Type String
+        Set-ItemProperty -Path $RegPath -Name "UninstallString" -Value $UninstCmd -Type String
+        Set-ItemProperty -Path $RegPath -Name "QuietUninstallString" -Value $QuietUninstCmd -Type String
+        Set-ItemProperty -Path $RegPath -Name "EstimatedSize" -Value $EstimatedKb -Type DWord
+        Set-ItemProperty -Path $RegPath -Name "NoModify" -Value 1 -Type DWord
+        Set-ItemProperty -Path $RegPath -Name "NoRepair" -Value 1 -Type DWord
+    } catch {
+        # Control Panel registration is best-effort; do not fail installation.
+    }
+}
+
+Stop-RunningThocci
 
 # 1. Install CLI binary (always preserved)
 # $PSScriptRoot is empty when piped into iex (irm | iex)
@@ -164,6 +265,10 @@ if (-not $CliOnly) {
     }
 }
 
+# Register in Windows Control Panel / Settings -> Installed apps so users can uninstall graphically
+$InstalledVersion = Get-InstalledVersion -CliPath $ExePath
+Register-WindowsUninstallEntry -Version $InstalledVersion -HasDesktop $DesktopInstalled
+
 # Add ~/.local/bin to User PATH if missing
 $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (-not $UserPath) {
@@ -183,6 +288,7 @@ Write-Host "$Check thocci CLI was successfully installed to $ExePath!" -Foregrou
 if ($DesktopInstalled) {
     Write-Host "$Check Thocci Desktop app was installed to $DesktopExePath!" -ForegroundColor Green
 }
+Write-Host "  Uninstall anytime from Windows Settings > Installed apps or Control Panel." -ForegroundColor Gray
 Write-Host ""
 
 if ($DesktopInstalled -and (-not $CliOnly) -and [Environment]::UserInteractive) {

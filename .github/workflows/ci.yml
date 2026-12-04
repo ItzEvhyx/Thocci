@@ -46,6 +46,23 @@ jobs:
         with:
           components: rustfmt, clippy
 
+      - name: Validate installer scripts
+        shell: bash
+        if: matrix.os != 'windows-latest'
+        run: bash -n install.sh
+
+      - name: Validate Windows installer script syntax
+        shell: pwsh
+        if: matrix.os == 'windows-latest'
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1).Path, [ref]$tokens, [ref]$errors)
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+
       - name: Format check
         run: cargo fmt --all -- --check
 

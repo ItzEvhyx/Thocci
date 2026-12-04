@@ -4,6 +4,8 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::uninstall::{self, UninstallInfo};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelRect {
     pub x: i32,
@@ -25,6 +27,7 @@ pub struct PlatformInfo {
     pub daemon_exe: String,
     pub permission_title: String,
     pub permission_steps: Vec<String>,
+    pub uninstall: UninstallInfo,
 }
 
 /// Compute a clamped physical-pixel top-left position for the Quick Actions popover.
@@ -124,11 +127,16 @@ pub fn fallback_popover_position(
     (x, y)
 }
 
-pub fn collect_platform_info(tray_available: bool, daemon_exe: &Path) -> PlatformInfo {
+pub fn collect_platform_info(
+    tray_available: bool,
+    daemon_exe: &Path,
+    app_exe: &Path,
+) -> PlatformInfo {
     let app_version = thocci_core::VERSION.to_owned();
     let os = std::env::consts::OS.to_owned();
     let arch = std::env::consts::ARCH.to_owned();
     let daemon_path = daemon_exe.display().to_string();
+    let uninstall = uninstall::collect_uninstall_info(app_exe);
 
     #[cfg(target_os = "macos")]
     {
@@ -150,6 +158,7 @@ pub fn collect_platform_info(tray_available: bool, daemon_exe: &Path) -> Platfor
                 ),
                 "Quit Thocci completely and reopen it so macOS applies the permission, then toggle Enable Thocci on.".to_owned(),
             ],
+            uninstall,
         }
     }
 
@@ -173,6 +182,7 @@ pub fn collect_platform_info(tray_available: bool, daemon_exe: &Path) -> Platfor
                 "Grant access once by adding your user to the input group: sudo usermod -aG input \"$USER\"".to_owned(),
                 "Log out and sign back in, then toggle Enable Thocci on the Home screen or run `thocci on`.".to_owned(),
             ],
+            uninstall,
         }
     }
 
@@ -194,6 +204,7 @@ pub fn collect_platform_info(tray_available: bool, daemon_exe: &Path) -> Platfor
                 "If keystrokes do not sound inside an elevated Administrator window, run Thocci with matching privileges.".to_owned(),
                 "Find Thocci in the taskbar notification area (or overflow tray) for Quick Actions.".to_owned(),
             ],
+            uninstall,
         }
     }
 }

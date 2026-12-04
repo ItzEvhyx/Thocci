@@ -438,12 +438,12 @@ fn cmd_uninstall(yes: bool, color: bool) -> u8 {
     if !yes {
         if color {
             print!(
-                "{}Uninstall Thocci and remove its state directory? [y/N]:{} ",
+                "{}Uninstall Thocci and remove its app files and state directory? [y/N]:{} ",
                 term::AMBER_BOLD,
                 term::RESET
             );
         } else {
-            print!("Uninstall Thocci and remove its state directory? [y/N]: ");
+            print!("Uninstall Thocci and remove its app files and state directory? [y/N]: ");
         }
         let _ = io::stdout().flush();
         let mut answer = String::new();
@@ -461,6 +461,14 @@ fn cmd_uninstall(yes: bool, color: bool) -> u8 {
     #[cfg(target_os = "linux")]
     tray::stop_external_tray();
     let _ = client::stop();
+
+    let isolated_state_override = std::env::var_os("THOCCI_STATE_DIR")
+        .filter(|dir| !dir.is_empty())
+        .is_some();
+
+    if !isolated_state_override {
+        remove_desktop_install_artifacts();
+    }
 
     let state = paths::state_dir();
     if state.exists() {
@@ -482,12 +490,15 @@ fn cmd_uninstall(yes: bool, color: bool) -> u8 {
         }
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let _ = std::process::Command::new("cmd")
                 .args([
                     "/C",
-                    "ping 127.0.0.1 -n 2 > nul & del /f /q",
-                    &exe.to_string_lossy(),
+                    "ping 127.0.0.1 -n 2 > nul & del /f /q \"%THOCCI_DEL_EXE%\"",
                 ])
+                .env("THOCCI_DEL_EXE", &exe)
+                .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
             println!("Scheduled binary removal: {}", exe.display());
         }
@@ -499,4 +510,141 @@ fn cmd_uninstall(yes: bool, color: bool) -> u8 {
         println!("Thocci uninstalled.");
     }
     0
+}
+
+fn remove_desktop_install_artifacts() {
+    const BUNDLE_ID: &str = "dev.itzevhyx.thocci";
+
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let desktop_bin = home.join(".local").join("bin").join("thocci-app");
+            if desktop_bin.is_file() && std::fs::remove_file(&desktop_bin).is_ok() {
+                println!("Removed desktop app: {}", desktop_bin.display());
+            }
+
+            let data_home = std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".local").join("share"));
+            let cache_home = std::env::var_os("XDG_CACHE_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".cache"));
+
+            let apps_dir = data_home.join("applications");
+            let desktop_file = apps_dir.join("thocci.desktop");
+            if desktop_file.is_file() && std::fs::remove_file(&desktop_file).is_ok() {
+                println!("Removed desktop entry: {}", desktop_file.display());
+            }
+            let icons_base = data_home.join("icons").join("hicolor");
+            for sz in ["32x32", "128x128", "256x256", "512x512"] {
+                let _ = std::fs::remove_file(icons_base.join(sz).join("apps").join("thocci.png"));
+            }
+            let _ = std::process::Command::new("update-desktop-database")
+                .arg(&apps_dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = std::fs::remove_dir_all(data_home.join(BUNDLE_ID));
+            let _ = std::fs::remove_dir_all(cache_home.join(BUNDLE_ID));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", "tell application \"Thocci\" to quit"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let lib = home.join("Library");
+            let _ = std::fs::remove_dir_all(lib.join("Application Support").join(BUNDLE_ID));
+            let _ = std::fs::remove_dir_all(lib.join("Caches").join(BUNDLE_ID));
+            let _ = std::fs::remove_dir_all(lib.join("WebKit").join(BUNDLE_ID));
+            let _ =
+                std::fs::remove_file(lib.join("Preferences").join(format!("{BUNDLE_ID}.plist")));
+
+            for app_bundle in [
+                PathBuf::from("/Applications/Thocci.app"),
+                home.join("Applications").join("Thocci.app"),
+            ] {
+                if app_bundle.is_dir() {
+                    match std::fs::remove_dir_all(&app_bundle) {
+                        Ok(()) => println!("Removed macOS app: {}", app_bundle.display()),
+                        Err(err) => eprintln!(
+                            "warning: could not remove {} ({err}); drag it to Trash from Finder -> Applications.",
+                            app_bundle.display()
+                        ),
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        // If the official NSIS uninstaller exists, run it silently first so Windows
+        // Control Panel registration and Start Menu shortcuts are removed cleanly.
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            let nsis_uninst = local_appdata.join("Thocci").join("uninstall.exe");
+            if nsis_uninst.is_file() {
+                let _ = std::process::Command::new(&nsis_uninst)
+                    .args(["/S", "/DELETEAPPDATA"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .status();
+            }
+            let _ = std::fs::remove_dir_all(local_appdata.join(BUNDLE_ID));
+        }
+
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/IM", "thocci-app.exe"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+
+        if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+            let _ = std::fs::remove_file(
+                appdata
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs")
+                    .join("Thocci.lnk"),
+            );
+            let _ = std::fs::remove_dir_all(appdata.join(BUNDLE_ID));
+        }
+
+        if let Some(userprofile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            let _ = std::fs::remove_file(userprofile.join("Desktop").join("Thocci.lnk"));
+            let local_desktop = userprofile
+                .join(".local")
+                .join("bin")
+                .join("thocci-app.exe");
+            if local_desktop.is_file() && std::fs::remove_file(&local_desktop).is_ok() {
+                println!("Removed desktop app: {}", local_desktop.display());
+            }
+        }
+
+        let _ = std::process::Command::new("reg")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Thocci-Local",
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 }

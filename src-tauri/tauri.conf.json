@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Thocci",
-  "version": "1.1.6",
+  "version": "1.1.7",
   "identifier": "dev.itzevhyx.thocci",
   "build": {
     "beforeDevCommand": "npm run build:ui",
@@ -19,6 +19,9 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "ItzEvhyx",
+    "homepage": "https://trythocci.app",
+    "copyright": "Copyright © 2026 Yhvhan Suba (ItzEvhyx)",
     "category": "Utility",
     "shortDescription": "Mechanical keyboard sounds for your desktop",
     "longDescription": "Thocci gives your physical keyboard a custom mechanical sound with 41 built-in soundpacks, local WAV import, and an interactive desktop dashboard.",
@@ -36,7 +39,8 @@
         "installerIcon": "icons/icon.ico",
         "uninstallerIcon": "icons/icon.ico",
         "displayLanguageSelector": false,
-        "compression": "lzma"
+        "compression": "lzma",
+        "installerHooks": "windows/hooks.nsh"
       }
     },
     "macOS": {

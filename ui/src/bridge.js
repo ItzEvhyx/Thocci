@@ -171,7 +171,7 @@ async function call(cmd, args = {}) {
       return Math.max(320, Math.min(600, Math.round(Number(args.height) || 320)));
     case "get_platform_info":
       return {
-        app_version: "1.1.6",
+        app_version: "1.1.7",
         os: "linux",
         arch: "x86_64",
         session_type: "browser-preview",
@@ -182,6 +182,12 @@ async function call(cmd, args = {}) {
         daemon_exe: "thocci",
         permission_title: "Desktop engine preview",
         permission_steps: ["Launch via `npm run dev` or the installed Thocci desktop package to connect to the Rust audio engine."],
+        uninstall: {
+          supported: false,
+          method: "dev",
+          summary: "In-app uninstall is unavailable in browser preview.",
+          manual_steps: ["Uninstall from Windows Settings / Control Panel, drag Thocci.app to Trash on macOS, or run `thocci uninstall` on Linux."],
+        },
       };
     case "get_overlay_placement":
     case "set_overlay_input_fullscreen":
@@ -250,12 +256,13 @@ async function call(cmd, args = {}) {
     case "check_for_update":
       return {
         available: false,
-        currentVersion: "1.1.6",
+        currentVersion: "1.1.7",
         version: null,
         notes: null,
       };
     case "install_update":
     case "open_external_url":
+    case "uninstall_app":
       return null;
     default:
       return null;
@@ -296,6 +303,7 @@ export const api = {
   installUpdate: () => call("install_update"),
   openExternalUrl: (url) => call("open_external_url", { url }),
   quitApp: () => call("quit_app"),
+  uninstallApp: (keepData = false) => call("uninstall_app", { keepData }),
 };
 
 export function currentTauriWindow() {

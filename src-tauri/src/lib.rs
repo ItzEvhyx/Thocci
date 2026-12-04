@@ -10,6 +10,7 @@ mod platform;
 mod prefs;
 mod preview;
 mod tray;
+mod uninstall;
 mod updater;
 
 use std::path::PathBuf;
@@ -884,7 +885,8 @@ async fn get_platform_info(app: AppHandle<Wry>) -> Result<PlatformInfo, String> 
         .load(Ordering::Acquire);
     tauri::async_runtime::spawn_blocking(move || {
         let exe = resolve_daemon_exe().unwrap_or_else(|_| PathBuf::from("thocci"));
-        platform::collect_platform_info(tray_available, &exe)
+        let app_exe = current_app_exe().unwrap_or_else(|| exe.clone());
+        platform::collect_platform_info(tray_available, &exe, &app_exe)
     })
     .await
     .map_err(|err| err.to_string())
@@ -980,6 +982,48 @@ fn open_external_url(url: String) -> Result<(), String> {
 async fn quit_app(app: AppHandle<Wry>) -> Result<(), String> {
     shutdown_and_exit(app).await;
     Ok(())
+}
+
+#[tauri::command]
+async fn uninstall_app(app: AppHandle<Wry>, keep_data: Option<bool>) -> Result<(), String> {
+    let exe =
+        current_app_exe().ok_or_else(|| "Could not locate the Thocci executable.".to_owned())?;
+    let info = uninstall::collect_uninstall_info(&exe);
+    if !info.supported {
+        return Err(info.summary);
+    }
+
+    let state = app.state::<AppState>();
+    state.is_quitting.store(true, Ordering::Release);
+    state.playback_enabled.store(false, Ordering::Release);
+    state.preview.quiesce();
+    state.shutdown_started.store(true, Ordering::Release);
+
+    tray::shutdown_tray(&app).await;
+    let lock = Arc::clone(&state.engine_lock);
+    let preview = Arc::clone(&state.preview);
+    let keep = keep_data.unwrap_or(false);
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = client::stop();
+        preview.shutdown();
+        uninstall::execute_in_app_uninstall(keep)
+    })
+    .await
+    .map_err(|err| err.to_string())?;
+
+    if let Err(err) = outcome {
+        state.is_quitting.store(false, Ordering::Release);
+        state.shutdown_started.store(false, Ordering::Release);
+        return Err(err);
+    }
+
+    app.exit(0);
+    Ok(())
+}
+
+pub fn run_standalone_uninstall(args: &[String]) -> u8 {
+    uninstall::run_standalone_uninstall(args)
 }
 
 pub(crate) async fn shutdown_and_exit(app: AppHandle<Wry>) {
@@ -1588,6 +1632,12 @@ pub fn run() {
             let initial_status = client::status();
             record_confirmed_status(handle, &initial_status);
 
+            // Ensure script/portable Windows installs register in Control Panel & Installed apps.
+            #[cfg(windows)]
+            let _ = std::thread::Builder::new()
+                .name("thocci-win-reg".to_owned())
+                .spawn(uninstall::ensure_windows_control_panel_registration);
+
             let ui_prefs = prefs::load_prefs();
             let (init_w, init_h) = if ui_prefs.onboarding_completed {
                 ui_prefs.effective_dashboard_size()
@@ -1739,6 +1789,7 @@ pub fn run() {
             install_update,
             open_external_url,
             quit_app,
+            uninstall_app,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Thocci Tauri application")

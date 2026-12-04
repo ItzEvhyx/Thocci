@@ -16,6 +16,7 @@ import {
   renderSetupGuideCreditsSection,
   renderSetupGuideMacosTroubleshootingSection,
   renderSetupGuideReleaseSection,
+  renderSetupGuideUninstallSection,
 } from "../src/dashboard.js";
 import {
   computeQuickActionsGaze,
@@ -712,18 +713,18 @@ test("favourites, pin icons, silent onboarding, and flat warning feedback match 
 });
 
 test("setup guide displays current app version and Added/Changed/Removed changelog at the top", async () => {
-  assert.equal(APP_RELEASE_NOTES.version, "1.1.6");
-  assert.equal(APP_RELEASE_NOTES.previousVersion, "1.1.5");
+  assert.equal(APP_RELEASE_NOTES.version, "1.1.7");
+  assert.equal(APP_RELEASE_NOTES.previousVersion, "1.1.6");
   assert.ok(APP_RELEASE_NOTES.added.length > 0);
   assert.ok(APP_RELEASE_NOTES.changed.length > 0);
 
-  const sectionHtml = renderSetupGuideReleaseSection("1.1.6");
-  assert.match(sectionHtml, /class="guide-version-pill">v1\.1\.6</);
-  assert.match(sectionHtml, /Changes from v1\.1\.5/);
+  const sectionHtml = renderSetupGuideReleaseSection("1.1.7");
+  assert.match(sectionHtml, /class="guide-version-pill">v1\.1\.7</);
+  assert.match(sectionHtml, /Changes from v1\.1\.6/);
   assert.match(sectionHtml, /guide-change-tag--added">Added</);
   assert.match(sectionHtml, /guide-change-tag--changed">Changed</);
-  assert.match(sectionHtml, /Open Anyway/);
-  assert.match(sectionHtml, /Input Monitoring/);
+  assert.match(sectionHtml, /Control Panel/);
+  assert.match(sectionHtml, /Uninstall Thocci/);
 
   const dashboardSrc = fs.readFileSync(path.join(root, "ui", "src", "dashboard.js"), "utf8");
   const releaseIdx = dashboardSrc.indexOf("${renderSetupGuideReleaseSection(currentAppVersion)}");
@@ -737,7 +738,7 @@ test("setup guide displays current app version and Added/Changed/Removed changel
   globalThis.window = {};
   try {
     const platform = await api.getPlatformInfo();
-    assert.equal(platform.app_version, "1.1.6");
+    assert.equal(platform.app_version, "1.1.7");
   } finally {
     if (prevWindow === undefined) {
       delete globalThis.window;
@@ -922,4 +923,85 @@ test("Wayland layer-shell panels avoid CSP-blocked inline styles, support Escape
     /api\.closeDashboard\(\)/,
     "onboarding close must invoke close_dashboard directly",
   );
+});
+
+test("setup guide renders OS-aware uninstall section and installers configure Windows Control Panel & macOS bundle hygiene", () => {
+  const winHtml = renderSetupGuideUninstallSection({
+    os: "windows",
+    uninstall: {
+      supported: true,
+      method: "nsis",
+      summary: "Stops Thocci and opens the Windows uninstaller.",
+      manual_steps: ["Open Control Panel -> Programs and Features."],
+    },
+  });
+  assert.match(winHtml, /<h3>Uninstalling Thocci<\/h3>/);
+  assert.match(winHtml, /id="guideUninstallBtn"/);
+  assert.match(winHtml, /Control Panel/);
+
+  const macHtml = renderSetupGuideUninstallSection({
+    os: "macos",
+    uninstall: {
+      supported: true,
+      method: "macos-app",
+      summary: "Moves Thocci.app to Trash.",
+      manual_steps: ["Drag Thocci from Applications to Trash."],
+    },
+  });
+  assert.match(macHtml, /id="guideUninstallBtn"/);
+  assert.match(macHtml, /Trash/);
+
+  const linuxPkgHtml = renderSetupGuideUninstallSection({
+    os: "linux",
+    uninstall: {
+      supported: false,
+      method: "linux-package",
+      summary: "Run `sudo apt remove thocci`.",
+      manual_steps: ["Use your Software Center."],
+    },
+  });
+  assert.equal(linuxPkgHtml.includes('id="guideUninstallBtn"'), false);
+  assert.match(linuxPkgHtml, /sudo apt remove thocci/);
+
+  const dashboardSrc = fs.readFileSync(path.join(root, "ui", "src", "dashboard.js"), "utf8");
+  const macosIdx = dashboardSrc.indexOf(
+    "${renderSetupGuideMacosTroubleshootingSection(info.os, info.daemon_exe)}",
+  );
+  const uninstallIdx = dashboardSrc.indexOf("${renderSetupGuideUninstallSection(info)}");
+  const creditsIdx = dashboardSrc.indexOf("${renderSetupGuideCreditsSection()}");
+  assert.ok(macosIdx > 0 && uninstallIdx > macosIdx && creditsIdx > uninstallIdx);
+
+  // Tauri bundle metadata & NSIS hooks
+  const tauriConf = JSON.parse(
+    fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8"),
+  );
+  assert.equal(tauriConf.bundle.publisher, "ItzEvhyx");
+  assert.equal(tauriConf.bundle.homepage, "https://trythocci.app");
+  assert.ok(tauriConf.bundle.copyright);
+  assert.equal(tauriConf.bundle.windows.nsis.installerHooks, "windows/hooks.nsh");
+  const hooksPath = path.join(root, "src-tauri", "windows", "hooks.nsh");
+  assert.ok(fs.existsSync(hooksPath), "NSIS hooks.nsh must exist");
+  const hooksSrc = fs.readFileSync(hooksPath, "utf8");
+  assert.match(hooksSrc, /!macro NSIS_HOOK_POSTINSTALL/);
+  assert.match(hooksSrc, /!macro NSIS_HOOK_PREUNINSTALL/);
+  assert.match(hooksSrc, /!macro NSIS_HOOK_POSTUNINSTALL/);
+  assert.match(hooksSrc, /\$UpdateMode <> 1/);
+  assert.match(hooksSrc, /\$DeleteAppDataCheckboxState = 1/);
+  assert.match(hooksSrc, /QuietUninstallString/);
+
+  // Windows PowerShell installer: strictly ASCII-only and registers Control Panel Uninstall key
+  const ps1Bytes = fs.readFileSync(path.join(root, "install.ps1"));
+  for (let i = 0; i < ps1Bytes.length; i++) {
+    assert.ok(ps1Bytes[i] <= 0x7f, `install.ps1 must be ASCII-only (non-ASCII byte at offset ${i})`);
+  }
+  const ps1Src = ps1Bytes.toString("utf8");
+  assert.match(ps1Src, /Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Thocci-Local/);
+  assert.match(ps1Src, /DisplayName/);
+  assert.match(ps1Src, /UninstallString/);
+  assert.match(ps1Src, /QuietUninstallString/);
+  assert.match(ps1Src, /--uninstall/);
+
+  // macOS shell installer registers bundle with LaunchServices
+  const shSrc = fs.readFileSync(path.join(root, "install.sh"), "utf8");
+  assert.match(shSrc, /lsregister -f/);
 });

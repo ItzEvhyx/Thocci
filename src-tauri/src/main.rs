@@ -22,6 +22,12 @@ fn main() -> ExitCode {
         };
     }
 
+    // Handle standalone `--uninstall` (invoked by Windows Control Panel / Installed apps)
+    // before Tauri / WebView2 starts so removal is instant with zero console window.
+    if args.iter().skip(1).any(|a| a == "--uninstall") {
+        return ExitCode::from(thocci_app_lib::run_standalone_uninstall(&args[1..]));
+    }
+
     thocci_app_lib::run();
     ExitCode::SUCCESS
 }
