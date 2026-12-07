@@ -171,10 +171,45 @@ impl MacosModifierState {
     }
 }
 
+/// Sided modifier transitions for visual clients. The sound listener keeps its
+/// existing aggregate behavior; visual chords must distinguish both physical sides.
+pub fn macos_visual_modifier(mac_key: u16, flags: u64) -> Option<KeyEvent> {
+    let (mask, code) = match mac_key {
+        0x38 => (0x2, 42),
+        0x3c => (0x4, 54),
+        0x3b => (0x1, 29),
+        0x3e => (0x2000, 97),
+        0x3a => (0x20, 56),
+        0x3d => (0x40, 100),
+        0x37 => (0x8, 125),
+        0x36 => (0x10, 126),
+        0x3f => (0x800000, 464),
+        _ => return None,
+    };
+    Some(KeyEvent {
+        code,
+        kind: if flags & mask != 0 {
+            KeyEventKind::Down
+        } else {
+            KeyEventKind::Up
+        },
+    })
+}
+
+/// Uses the same platform backend without touching the daemon's sound callback.
+#[cfg(target_os = "macos")]
+pub fn create_visual_listener() -> Result<Box<dyn KeyListener>> {
+    Ok(Box::new(macos_shared::SharedMacosListener::new(true)))
+}
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_peer;
+#[cfg(target_os = "macos")]
+mod macos_shared;
 #[cfg(windows)]
 mod windows;
 
@@ -195,6 +230,10 @@ pub type KeyCallback = Arc<dyn Fn(KeyEvent) + Send + Sync + 'static>;
 pub trait KeyListener: Send {
     fn start(&mut self, on_key: KeyCallback) -> Result<()>;
     fn stop(&mut self);
+    /// Capture health for optional visual clients; platform backends may override.
+    fn is_healthy(&self) -> bool {
+        true
+    }
 }
 
 pub fn create_listener() -> Result<Box<dyn KeyListener>> {
@@ -208,7 +247,7 @@ pub fn create_listener() -> Result<Box<dyn KeyListener>> {
     }
     #[cfg(target_os = "macos")]
     {
-        Ok(Box::new(macos::MacosTapListener::new()))
+        Ok(Box::new(macos_shared::SharedMacosListener::new(false)))
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
@@ -482,5 +521,37 @@ mod tests {
                 kind: KeyEventKind::Down,
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod visual_tests {
+    use super::*;
+    #[test]
+    fn visual_modifiers_keep_both_sides_independent() {
+        assert_eq!(
+            macos_visual_modifier(0x38, MAC_FLAG_SHIFT | 2)
+                .unwrap()
+                .kind,
+            KeyEventKind::Down
+        );
+        let right = macos_visual_modifier(0x3c, MAC_FLAG_SHIFT | 2 | 4).unwrap();
+        assert_eq!(
+            right,
+            KeyEvent {
+                code: 54,
+                kind: KeyEventKind::Down
+            }
+        );
+        // Releasing left while right remains held must release only left.
+        assert_eq!(
+            macos_visual_modifier(0x38, MAC_FLAG_SHIFT | 4).unwrap(),
+            KeyEvent {
+                code: 42,
+                kind: KeyEventKind::Up
+            }
+        );
+        assert_eq!(macos_visual_modifier(0x3f, 0x800000).unwrap().code, 464);
+        assert!(macos_visual_modifier(0x39, MAC_FLAG_ALPHA_SHIFT).is_none());
     }
 }

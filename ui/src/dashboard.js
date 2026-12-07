@@ -12,6 +12,7 @@
 import { api, currentTauriWindow, isTauriRuntime, listenEvent } from "./bridge.js";
 import { iconMarkup } from "./icons.js";
 import { mountInteractiveKeyboard } from "./keyboard.js";
+import { mountFloatingSettings } from "./floating-settings.js";
 import {
   MAX_PINNED_PACKS,
   PIN_LIMIT_MESSAGE,
@@ -251,6 +252,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
   let isTogglingEngine = false;
   let isSwitchingPack = false;
   let isSavingStereo = false;
+  let floatingBusy = false;
   let isImporting = false;
   let isDeletingPack = false;
   let volumeDragging = false;
@@ -467,6 +469,18 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
               </button>
             </div>
 
+            <div id="floatingRow" class="sidebar-row">
+              <div class="sidebar-row-left">
+                ${iconMarkup("keyboard")}
+                <span class="floating-setting-label"><span class="sidebar-row-title">Floating keyboard</span><span class="floating-setting-subline"><span class="floating-setting-note">Experimental</span><button id="floatingOptionsBtn" type="button" class="floating-customize-btn" aria-label="Customize floating keyboard">Customize…</button></span></span>
+              </div>
+              <button id="floatingToggle" type="button" class="switch-btn" role="switch"
+                aria-checked="${prefs.floating_keyboard ? "true" : "false"}" aria-label="Floating keyboard" aria-describedby="floatingExperimental">
+                <span class="switch-knob" aria-hidden="true"></span>
+              </button>
+              <span id="floatingExperimental" hidden>Experimental, macOS only</span>
+            </div>
+
             <button id="setupGuideBtn" type="button" class="sidebar-row sidebar-row--button">
               <div class="sidebar-row-left">
                 ${iconMarkup("setup-guide")}
@@ -553,6 +567,17 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
           <div id="typedFlyLayer" class="typed-fly-layer" aria-hidden="true"></div>
         </div>
       </main>
+      <dialog id="floatingOptions" class="modal-card floating-disclaimer floating-options" aria-labelledby="floatingSettingsHeading"></dialog>
+      <dialog id="floatingDisclaimer" class="modal-card floating-disclaimer" aria-labelledby="floatingDisclaimerHeading">
+        <h2 id="floatingDisclaimerHeading" class="modal-title">Experimental Feature</h2>
+        <p>The floating keyboard is currently experimental and optimized for macOS. You may encounter unexpected behavior, visual glitches, positioning issues, performance inconsistencies, or compatibility problems.</p>
+        <p>Some keystrokes may not be available for visualization due to macOS security and privacy restrictions.</p>
+        <p>You can disable this feature at any time from the application settings.</p>
+        <form method="dialog" class="modal-footer modal-footer--end">
+          <button value="cancel" type="submit" class="btn-secondary" autofocus>Cancel</button>
+          <button value="enable" type="submit" class="btn-primary">Enable floating keyboard</button>
+        </form>
+      </dialog>
       <div id="setupGuideModal" class="modal-backdrop" hidden></div>
       <div id="deletePackModal" class="modal-backdrop" hidden></div>
       <div id="uninstallModal" class="modal-backdrop" hidden></div>
@@ -588,6 +613,13 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
   const importWavLabel = root.querySelector("#importWavLabel");
   const animateToggle = root.querySelector("#animateToggle");
   const stereoToggle = root.querySelector("#stereoToggle");
+  const floatingToggle = root.querySelector("#floatingToggle");
+  const floatingDisclaimer = root.querySelector("#floatingDisclaimer");
+  const floatingOptions = root.querySelector("#floatingOptions");
+  const floatingSettings = mountFloatingSettings(floatingOptions, root.querySelector("#floatingOptionsBtn"), {
+    getPrefs: () => prefs,
+    onLayout: (layout) => { prefs = { ...prefs, floating_keyboard_layout: layout }; },
+  });
   const setupGuideBtn = root.querySelector("#setupGuideBtn");
   const sidebarTrinketEl = root.querySelector("#sidebarTrinket");
   const spBackBtn = root.querySelector("#spBackBtn");
@@ -612,7 +644,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
   const pinFeedback = root.querySelector("#pinFeedback");
 
   function isAnyModalOpen() {
-    return !setupGuideModal.hidden || !deletePackModal.hidden || !uninstallModal.hidden;
+    return floatingOptions.open || floatingDisclaimer.open || !setupGuideModal.hidden || !deletePackModal.hidden || !uninstallModal.hidden;
   }
 
   // Prevent pointer clicks on buttons / switches / sliders from leaving sticky DOM
@@ -646,7 +678,9 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
         'button, input[type="range"], input[type="checkbox"], input[type="radio"], [role="switch"]',
       );
       blurActiveElement(null);
-      if (control && isPointerBlurControl(control)) {
+      // Native range controls need their default mouse-down action to drag.
+      // The volume slider handles its own pointer interaction separately.
+      if (control && isPointerBlurControl(control) && !control.matches('input[type="range"]')) {
         ev.preventDefault();
       }
     },
@@ -1288,6 +1322,19 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
   let isCheckingUpdate = false;
   let isInstallingUpdate = false;
 
+  keyboard.setGlobalInput(prefs.floating_keyboard);
+  const unlistenVisualKeys = await listenEvent("thocci://visual-keys", (state) => {
+    if (prefs.floating_keyboard) keyboard.setPhysicalSnapshot(state);
+  });
+  const unlistenFloatingError = await listenEvent("thocci://floating-error", (message) => {
+    void reconcileAll();
+    setBanner("error", String(message), { showGuide: true });
+  });
+  if (prefs.floating_keyboard) {
+    keyboard.setPhysicalSnapshot(await api.floatingKeyboardSnapshot());
+  }
+
+
   function setBanner(
     kind,
     text,
@@ -1470,6 +1517,8 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
     browseSoundpacksBtn.disabled = !enabled;
     importWavBtn.disabled = !enabled || isImporting;
     animateToggle.disabled = !enabled;
+    floatingToggle.disabled = !enabled || floatingBusy;
+    floatingToggle.title = enabled ? "Floating keyboard" : "Turn Thocci on to use the floating keyboard";
     stereoToggle.setAttribute("aria-checked", status.stereo ? "true" : "false");
     stereoToggle.disabled = isSavingStereo;
     themeToggleBtn.disabled = !enabled;
@@ -1690,12 +1739,16 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
       catalog = freshCatalog;
       status = freshStatus;
       if (freshPrefs) {
+        const prevFloating = prefs.floating_keyboard;
         prefs = {
           ...prefs,
           ...freshPrefs,
           pinned_packs: Array.isArray(freshPrefs.pinned_packs) ? [...freshPrefs.pinned_packs] : [],
         };
         applyTheme();
+        floatingToggle.setAttribute("aria-checked", prefs.floating_keyboard ? "true" : "false");
+        if (prevFloating !== prefs.floating_keyboard) keyboard.setGlobalInput(prefs.floating_keyboard);
+        if (prefs.floating_keyboard) keyboard.setPhysicalSnapshot(await api.floatingKeyboardSnapshot());
         animateToggle.setAttribute("aria-checked", prefs.animate_mascot ? "true" : "false");
         stage.setAnimated(prefs.animate_mascot);
         trinket?.setAnimated(prefs.animate_mascot);
@@ -1976,6 +2029,50 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
     } catch (err) {
       setBanner("error", `Could not save animation preference: ${String(err)}`);
     }
+  });
+
+  async function changeFloating(enabled, acknowledged = false) {
+    if (floatingBusy || !status.running) return;
+    floatingBusy = true;
+    floatingToggle.disabled = true;
+    try {
+      const saved = await api.setFloatingKeyboard(enabled, acknowledged);
+      if (prefs.floating_keyboard !== saved.floating_keyboard) keyboard.setGlobalInput(saved.floating_keyboard);
+      prefs = saved;
+      if (prefs.floating_keyboard) keyboard.setPhysicalSnapshot(await api.floatingKeyboardSnapshot());
+      floatingToggle.setAttribute("aria-checked", prefs.floating_keyboard ? "true" : "false");
+    } catch (err) {
+      setBanner("error", String(err), { showGuide: true });
+    } finally {
+      floatingBusy = false;
+      floatingToggle.disabled = !status.running;
+    }
+  }
+  function requestFloatingSetup() {
+    if (!status.running) {
+      setBanner("warn", "Turn Thocci on to use the floating keyboard.");
+      return;
+    }
+    if (floatingBusy || prefs.floating_keyboard) return;
+    if ((prefs.floating_keyboard_ack_version || 0) < 1) {
+      floatingDisclaimer.returnValue = "cancel";
+      if (!floatingDisclaimer.open) floatingDisclaimer.showModal();
+    } else {
+      void changeFloating(true);
+    }
+  }
+  floatingToggle.addEventListener("click", () => {
+    if (floatingBusy || !status.running) return;
+    if (!prefs.floating_keyboard && (prefs.floating_keyboard_ack_version || 0) < 1) {
+      floatingDisclaimer.returnValue = "cancel";
+      floatingDisclaimer.showModal();
+    } else {
+      void changeFloating(!prefs.floating_keyboard);
+    }
+  });
+  floatingDisclaimer.addEventListener("close", () => {
+    floatingToggle.focus({ preventScroll: true });
+    if (floatingDisclaimer.returnValue === "enable") void changeFloating(true, true);
   });
 
   // Stereo audio toggle (persisted in core engine state; allowed even while playback is off)
@@ -2762,6 +2859,7 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
 
   // Global keyboard shortcuts (Escape closes modal or Soundpacks sidebar)
   function handleDashboardKeyDown(ev) {
+    if (floatingOptions.open || floatingDisclaimer.open) return;
     if (ev.key === "Escape") {
       if (!uninstallModal.hidden) {
         ev.preventDefault();
@@ -2834,12 +2932,16 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
         setSidebarView("soundpacks", { animate: true, manageFocus: true });
       } else if (payload?.view === "settings") {
         setSidebarView("settings", { animate: true, manageFocus: true });
+      } else if (payload?.view === "floating-keyboard") {
+        setSidebarView("settings", { animate: true, manageFocus: true });
+        requestFloatingSetup();
       }
       void reconcileAll();
     }),
     listenEvent("thocci://prefs-changed", (nextPrefs) => {
       if (nextPrefs) {
         const prevTheme = resolvedTheme();
+        const prevFloating = prefs.floating_keyboard;
         const prevAnimate = prefs.animate_mascot;
         const prevPins = Array.isArray(prefs.pinned_packs) ? prefs.pinned_packs : [];
         const nextPins = Array.isArray(nextPrefs.pinned_packs) ? [...nextPrefs.pinned_packs] : [];
@@ -2853,6 +2955,11 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
         };
         if (resolvedTheme() !== prevTheme) {
           applyTheme({ atomic: true });
+        }
+        if (prefs.floating_keyboard !== prevFloating) {
+          floatingToggle.setAttribute("aria-checked", prefs.floating_keyboard ? "true" : "false");
+          keyboard.setGlobalInput(prefs.floating_keyboard);
+          if (prefs.floating_keyboard) void api.floatingKeyboardSnapshot().then((state) => keyboard.setPhysicalSnapshot(state)).catch(() => {});
         }
         if (prefs.animate_mascot !== prevAnimate) {
           animateToggle.setAttribute("aria-checked", prefs.animate_mascot ? "true" : "false");
@@ -2924,6 +3031,8 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
       .catch(() => {});
   }
 
+  if (initialRoute === "floating-keyboard") requestFloatingSetup();
+
   // Check silently for signed updates once per app session (not on every idle reopen)
   if (isTauriRuntime() && bootstrap?.should_check_update !== false) {
     updateCheckTimer = setTimeout(() => {
@@ -2947,6 +3056,10 @@ export async function mountDashboard(root, { initialPrefs, initialRoute = null, 
       cleanupThemeTransition();
       window.removeEventListener("keydown", handleTypingGameGuard);
       window.removeEventListener("keydown", handleDashboardKeyDown);
+      unlistenVisualKeys();
+      unlistenFloatingError();
+      floatingSettings.destroy();
+      floatingDisclaimer.close();
       keyboard.destroy();
       stage.destroy();
       trinket?.destroy();

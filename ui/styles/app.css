@@ -522,14 +522,14 @@ body[data-layer-backdrop="true"] .qa-shell {
 .qa-pinned-toggle {
   position: absolute;
   top: 118px;
-  left: 18px;
+  left: 168px;
   right: 18px;
-  width: 252px;
+  width: 102px;
   height: 31px;
   display: grid;
-  grid-template-columns: 16px 1fr 16px;
-  gap: 8px;
-  padding: 0 9px;
+  grid-template-columns: 14px 1fr 12px;
+  gap: 4px;
+  padding: 0 7px;
   color: #4D5260;
   text-align: left;
   font-size: 13px;
@@ -537,8 +537,8 @@ body[data-layer-backdrop="true"] .qa-shell {
 }
 
 .qa-pinned-toggle .ui-icon {
-  height: 16px;
-  width: 16px;
+  height: 14px;
+  width: 14px;
   color: currentColor;
 }
 
@@ -551,7 +551,8 @@ body[data-layer-backdrop="true"] .qa-shell {
   transform: rotate(-90deg);
 }
 
-.qa-pinned-toggle:focus-visible {
+.qa-pinned-toggle:focus-visible,
+.qa-floating-toggle:focus-visible {
   outline: 2px solid #FFFFFF;
   outline-offset: 2px;
   box-shadow: none;
@@ -3307,4 +3308,90 @@ body[data-layer-backdrop="true"] .qa-shell {
   .workspace-inner {
     max-width: 100%;
   }
+}
+
+/* Shared keyboard SVG and theme tokens; this view always follows system appearance. */
+body.mode-floating-keyboard { background: transparent !important; pointer-events: none; }
+.mode-floating-keyboard .app-root { display: grid; place-items: center; }
+.floating-keyboard-card {
+  width: calc(100% - 16px);
+  aspect-ratio: 850 / 364;
+  opacity: 1;
+  transform: translateY(3px) scale(.96);
+  transition: transform 240ms cubic-bezier(.2,.8,.2,1);
+  filter: drop-shadow(0 3px 4px rgba(0,0,0,.20));
+  pointer-events: none;
+}
+.floating-keyboard-card.is-visible { transform: translateY(0) scale(1); }
+.floating-keyboard-card:not(.is-visible) { transition-duration: 180ms; transition-timing-function: ease-in; }
+.floating-keyboard-card .keyboard-svg { pointer-events: none; }
+.floating-setting-label { display: flex; flex-direction: column; gap: 1px; }
+.floating-setting-note { font-size: 9px; line-height: 1.2; color: var(--text-secondary); }
+.floating-disclaimer { margin: auto; padding: 24px; position: fixed; inset: 0; height: fit-content; }
+.floating-disclaimer:not([open]) { display: none; }
+.floating-disclaimer::backdrop { background: rgba(0,0,0,.35); }
+.floating-disclaimer p { line-height: 1.55; font-size: 13px; }
+@media (prefers-reduced-motion: reduce) {
+  .floating-keyboard-card, .floating-keyboard-card.is-visible { transform: none; transition: none; }
+}
+
+.kb-key-logo { color: var(--kb-legend); fill: currentColor; transition: color 70ms ease; }
+.kb-key[data-pressed="true"] .kb-key-logo { color: var(--kb-pressed-legend); }
+.floating-setting-subline { display: flex; align-items: center; gap: 8px; }
+.floating-customize-btn { border: 0; padding: 0; background: none; color: var(--text-secondary); font: inherit; font-size: 10px; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.floating-customize-btn:hover { color: var(--text-primary); }
+.floating-options { max-width: 460px; padding: 0; }
+.floating-options-body { display: flex; flex-direction: column; gap: 14px; }
+.floating-size-label, .floating-range-hints, .floating-follow-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.floating-size-label { font-size: 13px; font-weight: 600; }
+.floating-size-label output { font-variant-numeric: tabular-nums; color: var(--text-secondary); }
+.floating-options input[type="range"] { width: 100%; margin: 0; accent-color: var(--text-primary); }
+.floating-range-hints { font-size: 11px; color: var(--text-secondary); }
+.floating-follow-row { padding-top: 12px; border-top: 1px solid var(--border-rim); font-size: 13px; }
+.floating-follow-row small { display: block; margin-top: 4px; color: var(--text-secondary); font-size: 11px; }
+.floating-options .floating-options-hint { margin: 0; color: var(--text-secondary); font-size: 12px; }
+.floating-settings-error { color: var(--text-primary); }
+.floating-position-toolbar { height: 28px; display: flex; align-items: center; justify-content: space-between; flex: 0 0 28px; width: 100%; padding: 0 8px; border-radius: 8px; background: var(--bg-window); color: var(--text-primary); font-size: 11px; pointer-events: auto; }
+.floating-position-toolbar[hidden] { display: none; }
+.floating-position-toolbar button { border: 0; border-radius: 5px; padding: 3px 9px; background: var(--bg-surface); color: var(--text-primary); font: inherit; font-weight: 600; cursor: pointer; }
+.floating-position-handle { flex: 1; cursor: grab; touch-action: none; }
+.mode-floating-keyboard.is-positioning .app-root { display: grid; grid-template-rows: 34px minmax(0, 1fr); gap: 0; padding: 0 8px; }
+.mode-floating-keyboard.is-positioning .floating-keyboard-card { width: 100%; flex: 0 0 auto; transform: none; pointer-events: auto; cursor: grab; touch-action: none; }
+.mode-floating-keyboard.is-dragging .floating-keyboard-card, .mode-floating-keyboard.is-dragging .floating-position-handle { cursor: grabbing; }
+
+.qa-floating-toggle {
+  position: absolute;
+  top: 118px;
+  left: 18px;
+  width: 140px;
+  height: 31px;
+  display: grid;
+  grid-template-columns: 16px 1fr 8px;
+  gap: 6px;
+  padding: 0 8px;
+  text-align: left;
+  font-size: 11px;
+  line-height: 1.05;
+  font-weight: 600;
+}
+.qa-floating-toggle .ui-icon { width: 16px; height: 16px; }
+.qa-floating-state { width: 7px; height: 7px; border-radius: 50%; background: #A6AAB3; }
+.qa-floating-toggle[aria-checked="true"] .qa-floating-state { background: #32834B; }
+
+/* The Floating keyboard switch follows the master Thocci availability. */
+.dashboard-shell[data-thocci-enabled="false"] #floatingToggle {
+  filter: grayscale(1);
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.dashboard-shell[data-thocci-enabled="false"] #floatingRow .sidebar-row-title,
+.dashboard-shell[data-thocci-enabled="false"] #floatingRow .sidebar-row-left > .ui-icon {
+  filter: grayscale(1);
+  opacity: 0.4;
+}
+.qa-floating-toggle:disabled {
+  filter: grayscale(1);
+  opacity: 0.4;
+  cursor: not-allowed;
+  transform: none;
 }

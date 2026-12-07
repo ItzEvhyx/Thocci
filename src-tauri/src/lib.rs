@@ -4,6 +4,9 @@
 //! desktop dashboard, Quick Actions popover, and `thocci` CLI share one daemon,
 //! one pack catalog, and one volume setting while keeping UI preferences separate.
 
+mod floating;
+#[cfg(any(target_os = "macos", test))]
+mod floating_motion;
 #[cfg(target_os = "linux")]
 mod layer_shell;
 mod platform;
@@ -1027,6 +1030,7 @@ pub fn run_standalone_uninstall(args: &[String]) -> u8 {
 }
 
 pub(crate) async fn shutdown_and_exit(app: AppHandle<Wry>) {
+    floating::shutdown(&app);
     let state = app.state::<AppState>();
     state.is_quitting.store(true, Ordering::Release);
     state.playback_enabled.store(false, Ordering::Release);
@@ -1168,6 +1172,7 @@ fn ensure_main_window(
     };
     let url = match route {
         Some("soundpacks") => WebviewUrl::App("index.html?view=soundpacks".into()),
+        Some("floating-keyboard") => WebviewUrl::App("index.html?view=floating-setup".into()),
         _ => WebviewUrl::App("index.html".into()),
     };
 
@@ -1457,6 +1462,7 @@ pub(crate) fn current_app_exe() -> Option<PathBuf> {
     normalized.is_file().then_some(normalized)
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn resolve_sibling_cli_exe() -> Option<PathBuf> {
     let current = current_app_exe()?;
     let sibling_name = if cfg!(windows) {
@@ -1472,11 +1478,13 @@ pub(crate) fn resolve_sibling_cli_exe() -> Option<PathBuf> {
     }
 }
 
-/// Prefer a version-matched sibling `thocci` CLI binary for the background
+/// Outside macOS, prefer a version-matched sibling `thocci` CLI for the background
 /// daemon so the headless audio engine links only ~6 libraries instead of 145
 /// GTK/WebKit shared libraries (~25 MiB RAM savings). Falls back cleanly to
 /// `thocci-app daemon ...` if no matching sibling CLI exists (e.g. dev builds
 /// or immediately after a desktop-only in-app update).
+/// macOS always uses this app image so the capture broker can authenticate its
+/// daemon with the same designated code requirement, including ad-hoc builds.
 fn resolve_daemon_exe() -> std::io::Result<PathBuf> {
     static CACHED: OnceLock<PathBuf> = OnceLock::new();
     if let Some(cached) = CACHED.get() {
@@ -1485,6 +1493,9 @@ fn resolve_daemon_exe() -> std::io::Result<PathBuf> {
         }
     }
 
+    // macOS capture IPC authenticates peers against this executable's code
+    // identity. Run the daemon from the same image, including ad-hoc dev builds.
+    #[cfg(not(target_os = "macos"))]
     if let Some(candidate) = resolve_sibling_cli_exe() {
         let _ = CACHED.set(candidate.clone());
         return Ok(candidate);
@@ -1514,6 +1525,7 @@ fn normalize_exe_path(path: PathBuf) -> PathBuf {
     path
 }
 
+#[cfg(not(target_os = "macos"))]
 fn sibling_cli_matches_version(candidate: &PathBuf) -> bool {
     let mut cmd = std::process::Command::new(candidate);
     cmd.arg("--version")
@@ -1569,8 +1581,11 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     layer_shell::silence_ayatana_deprecation_warning();
 
-    tauri::Builder::default()
-        .manage(AppState::default())
+    let builder = tauri::Builder::default().manage(AppState::default());
+    #[cfg(target_os = "macos")]
+    let builder = builder.manage(floating::macos::Service::default());
+
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -1613,6 +1628,8 @@ pub fn run() {
                 handle.exit(0);
                 return Ok(());
             }
+
+            floating::startup(handle);
 
             // Probe Wayland layer-shell upfront so both Dashboard and
             // `--quick-actions` cold starts use native Overlay surfaces.
@@ -1756,6 +1773,13 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            floating::set_floating_keyboard,
+            floating::floating_keyboard_ready,
+            floating::floating_keyboard_snapshot,
+            floating::floating_keyboard_layout,
+            floating::configure_floating_keyboard,
+            floating::position_floating_keyboard,
+            floating::drag_floating_keyboard,
             get_bootstrap_state,
             get_status,
             list_packs,
@@ -1812,6 +1836,7 @@ pub fn run() {
                 shutdown_sync_on_exit(app);
             }
             RunEvent::Exit => {
+                floating::shutdown(app);
                 shutdown_sync_on_exit(app);
             }
             _ => {}

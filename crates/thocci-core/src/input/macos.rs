@@ -21,14 +21,23 @@ use crate::{Error, Result};
 
 pub struct MacosTapListener {
     stop: Arc<AtomicBool>,
+    healthy: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    visual_callback: Option<KeyCallback>,
 }
 
 impl MacosTapListener {
+    pub fn broadcast(callback: KeyCallback) -> Self {
+        let mut listener = Self::new();
+        listener.visual_callback = Some(callback);
+        listener
+    }
     pub fn new() -> Self {
         Self {
             stop: Arc::new(AtomicBool::new(false)),
+            healthy: Arc::new(AtomicBool::new(false)),
             thread: None,
+            visual_callback: None,
         }
     }
 }
@@ -37,11 +46,13 @@ impl KeyListener for MacosTapListener {
     fn start(&mut self, on_key: KeyCallback) -> Result<()> {
         self.stop.store(false, Ordering::Release);
         let stop = Arc::clone(&self.stop);
+        let healthy = Arc::clone(&self.healthy);
+        let visual_callback = self.visual_callback.clone();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
 
         let handle = thread::Builder::new()
             .name("thocci-cgevent".to_owned())
-            .spawn(move || tap_thread(on_key, stop, ready_tx))
+            .spawn(move || tap_thread(on_key, stop, healthy, visual_callback, ready_tx))
             .map_err(|err| Error::new(format!("Could not spawn macOS event tap thread: {err}")))?;
 
         match ready_rx.recv() {
@@ -60,7 +71,12 @@ impl KeyListener for MacosTapListener {
         }
     }
 
+    fn is_healthy(&self) -> bool {
+        self.healthy.load(Ordering::Acquire)
+    }
+
     fn stop(&mut self) {
+        self.healthy.store(false, Ordering::Release);
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -74,10 +90,25 @@ impl Drop for MacosTapListener {
     }
 }
 
-fn tap_thread(on_key: KeyCallback, stop: Arc<AtomicBool>, ready_tx: mpsc::Sender<Result<()>>) {
+fn tap_thread(
+    on_key: KeyCallback,
+    stop: Arc<AtomicBool>,
+    healthy: Arc<AtomicBool>,
+    visual_callback: Option<KeyCallback>,
+    ready_tx: mpsc::Sender<Result<()>>,
+) {
+    let callback_health = Arc::clone(&healthy);
     let modifier_state = Arc::new(Mutex::new(MacosModifierState::new()));
     let cb_mods = Arc::clone(&modifier_state);
     let cb = on_key;
+    let audio = cb.clone();
+    let visual = visual_callback.clone();
+    let both: KeyCallback = Arc::new(move |event| {
+        audio(event);
+        if let Some(visual) = &visual {
+            visual(event);
+        }
+    });
 
     let tap = match CGEventTap::new(
         CGEventTapLocation::HID,
@@ -89,7 +120,28 @@ fn tap_thread(on_key: KeyCallback, stop: Arc<AtomicBool>, ready_tx: mpsc::Sender
             CGEventType::FlagsChanged,
         ],
         move |_proxy, etype, event| {
-            handle_event(etype, event, &cb_mods, &cb);
+            if matches!(
+                etype,
+                CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+            ) {
+                callback_health.store(false, Ordering::Release);
+                return CallbackResult::Keep;
+            }
+            if matches!(etype, CGEventType::FlagsChanged) {
+                if event.get_integer_value_field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID) == 0 {
+                    let key =
+                        event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+                    if let (Some(visual), Some(ev)) = (
+                        &visual_callback,
+                        crate::input::macos_visual_modifier(key, event.get_flags().bits()),
+                    ) {
+                        visual(ev);
+                    }
+                }
+                handle_event(etype, event, &cb_mods, &cb);
+            } else {
+                handle_event(etype, event, &cb_mods, &both);
+            }
             CallbackResult::Keep
         },
     ) {
@@ -113,6 +165,7 @@ fn tap_thread(on_key: KeyCallback, stop: Arc<AtomicBool>, ready_tx: mpsc::Sender
     tap.enable();
 
     log::info!("macOS CGEventTap keyboard listener active");
+    healthy.store(true, Ordering::Release);
     let _ = ready_tx.send(Ok(()));
 
     while !stop.load(Ordering::Acquire) {

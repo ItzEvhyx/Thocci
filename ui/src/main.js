@@ -18,6 +18,12 @@ async function boot() {
   const params = new URLSearchParams(window.location.search);
   const view = params.get("view");
 
+  if (view === "floating-keyboard") {
+    const { mountFloatingKeyboard } = await import("./floating-keyboard.js");
+    await mountFloatingKeyboard(root);
+    return;
+  }
+
   // Single batched IPC call for prefs, daemon status, catalog, and overlay placement
   // (SVG icons/mascot layers are pre-inlined at build time, so preloadUiIcons is instant).
   const [, bootstrap] = await Promise.all([
@@ -45,7 +51,7 @@ async function boot() {
 
   await mountDashboard(root, {
     initialPrefs: prefs,
-    initialRoute: view === "soundpacks" ? "soundpacks" : null,
+    initialRoute: view === "floating-setup" ? "floating-keyboard" : view === "soundpacks" ? "soundpacks" : null,
     bootstrap,
   });
 }

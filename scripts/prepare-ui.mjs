@@ -205,6 +205,9 @@ for (const relFile of ["tokens.json", path.join("brand", "thocci-wordmark.svg")]
   fs.copyFileSync(path.join(srcDesktop, relFile), path.join(destVendor, relFile));
 }
 
+// Reuse the original monochrome Thocci vector on the Escape key.
+fs.copyFileSync(path.join(srcDesktop, "brand", "tray", "thocci-tray-template.svg"), path.join(destVendor, "thocci-symbol.svg"));
+
 // Sync official ESC app icons into src-tauri/icons as RGBA PNGs + ICNS + ICO.
 fs.mkdirSync(destTauriIcons, { recursive: true });
 const pngIcons = [
@@ -254,7 +257,7 @@ const inlineMascotFiles = [
   "thocci-excited.svg",
   "thocci-pillow.svg",
 ];
-const inlineEntries = {};
+const inlineEntries = { "./vendor/thocci-symbol.svg": fs.readFileSync(path.join(destVendor, "thocci-symbol.svg"), "utf8") };
 for (const name of inlineIconNames) {
   const rel = `./vendor/icons/${name}.svg`;
   inlineEntries[rel] = fs.readFileSync(path.join(destVendor, "icons", `${name}.svg`), "utf8");
