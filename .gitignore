@@ -7,3 +7,5 @@ src-tauri/gen/schemas/
 ui/vendor/
 *.md
 !/README.md
+
+!/report.md

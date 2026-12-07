@@ -61,6 +61,9 @@ const mockState = {
     onboarding_completed: true,
     theme: null,
     animate_mascot: true,
+    floating_keyboard: false,
+    floating_keyboard_ack_version: 0,
+    floating_keyboard_layout: { size_percent: 100, follow_cursor: true, x: null, y: null },
     window_width: null,
     window_height: null,
     pinned_packs: loadMockPins(),
@@ -116,6 +119,19 @@ async function call(cmd, args = {}) {
       mockState.status.pack = args.packId;
       mockState.status.saved_pack = args.packId;
       return { ...mockState.status };
+    case "floating_keyboard_layout":
+      return { layout: { ...mockState.prefs.floating_keyboard_layout }, positioning: false, revision: 0 };
+    case "configure_floating_keyboard": {
+      const layout = { ...mockState.prefs.floating_keyboard_layout,
+        size_percent: Math.max(50, Math.min(200, Number(args.sizePercent) || 100)), follow_cursor: Boolean(args.followCursor) };
+      if (args.persist) mockState.prefs.floating_keyboard_layout = layout;
+      return { layout, positioning: false, revision: 0 };
+    }
+    case "position_floating_keyboard":
+    case "drag_floating_keyboard":
+      throw new Error("Positioning is available in the macOS desktop app.");
+    case "set_floating_keyboard":
+      throw new Error("Floating keyboard is currently available in the macOS desktop app.");
     case "set_stereo": {
       const enabled = Boolean(args.enabled);
       mockState.status.stereo = enabled;
@@ -278,6 +294,13 @@ export const api = {
   toggleDaemon: () => call("toggle_daemon"),
   setVolume: (level) => call("set_volume", { level }),
   setPack: (packId) => call("set_pack", { packId }),
+  setFloatingKeyboard: (enabled, acknowledged = false) => call("set_floating_keyboard", { enabled, acknowledged }),
+  floatingKeyboardLayout: () => call("floating_keyboard_layout"),
+  configureFloatingKeyboard: (sizePercent, followCursor, persist = true) => call("configure_floating_keyboard", { sizePercent, followCursor, persist }),
+  positionFloatingKeyboard: (positioning) => call("position_floating_keyboard", { positioning }),
+  dragFloatingKeyboard: (phase, xRatio = 0, yRatio = 0) => call("drag_floating_keyboard", { phase, xRatio, yRatio }),
+  floatingKeyboardReady: () => call("floating_keyboard_ready"),
+  floatingKeyboardSnapshot: () => call("floating_keyboard_snapshot"),
   setStereo: (enabled) => call("set_stereo", { enabled }),
   pickAndImportWav: () => call("pick_and_import_wav"),
   importWavPack: (path, name = null) => call("import_wav_pack", { path, name }),

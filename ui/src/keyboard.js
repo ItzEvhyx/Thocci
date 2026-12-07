@@ -1,3 +1,5 @@
+import { loadTextAsset } from "./icons.js";
+
 /**
  * Interactive Modern MacBook / Apple Magic Keyboard (ANSI 78-key) renderer & input controller.
  *
@@ -182,7 +184,7 @@ function buildModernMacBookLayout() {
   // Row 0: Full-height modern MacBook function row (14 keys)
   const wEsc = innerW - 13 * u - 13 * gap; // 1.5u exact
   pushRow(0, [
-    { code: "Escape", w: wEsc, label: "esc", corner: "bl", size: 10.5 },
+    { code: "Escape", w: wEsc, label: "esc", corner: "bl", size: 10.5, brandLogo: true },
     { code: "F1", w: u, glyph: "brightnessDown", sub: "F1" },
     { code: "F2", w: u, glyph: "brightnessUp", sub: "F2" },
     { code: "F3", w: u, glyph: "missionControl", sub: "F3" },
@@ -362,9 +364,11 @@ function appendText(parent, text, x, y, size, anchor = "middle", weight = 450) {
 
 export async function mountInteractiveKeyboard(
   container,
-  { onPointerAudition, onVisualActivity, onKeyTyped },
+  { onPointerAudition, onVisualActivity, onKeyTyped, interactive = true, bindLocal = true } = {},
 ) {
   const layout = buildModernMacBookLayout();
+  const logoSource = await loadTextAsset("./vendor/thocci-symbol.svg");
+  const logoDocument = new DOMParser().parseFromString(logoSource, "image/svg+xml").documentElement;
 
   const svg = svgEl("svg", {
     class: "keyboard-svg",
@@ -429,6 +433,8 @@ export async function mountInteractiveKeyboard(
   const keyNodes = new Map();
   const tracker = new KeyHoldTracker();
   let enabled = true;
+  let globalInput = !bindLocal;
+  let snapshotRevision = -1;
 
   function syncKeyVisual(code) {
     const node = keyNodes.get(code);
@@ -508,6 +514,16 @@ export async function mountInteractiveKeyboard(
     );
 
     // Key legends & macOS glyphs
+    if (key.brandLogo) {
+      const logo = svgEl("svg", { class: "kb-key-logo", x: 7.2, y: 6, width: 24, height: 24,
+        viewBox: logoDocument.getAttribute("viewBox"), "aria-hidden": "true", focusable: "false" });
+      for (const source of logoDocument.children) {
+        const node = document.importNode(source, true);
+        if (node.hasAttribute("fill")) node.setAttribute("fill", "currentColor");
+        logo.appendChild(node);
+      }
+      body.appendChild(logo);
+    }
     if (key.center) {
       appendText(body, key.center, key.w / 2, key.h / 2, 14.5, "middle", 450);
     }
@@ -569,7 +585,7 @@ export async function mountInteractiveKeyboard(
 
     // Pointer / touch audition handlers
     g.addEventListener("pointerdown", (ev) => {
-      if (!enabled) return;
+      if (!enabled || !interactive) return;
       if (ev.pointerType === "mouse" && ev.button !== 0) return;
       if (
         document.activeElement instanceof HTMLElement &&
@@ -628,15 +644,15 @@ export async function mountInteractiveKeyboard(
   }
 
   function handleKeyDown(ev) {
-    if (!enabled) return;
+    if (!enabled || !bindLocal) return;
     if (ev.repeat) return;
     const code = ev.code;
     if (!code || !keyNodes.has(code)) return;
 
     const editable = isEditableTarget(ev.target);
-    const changed = tracker.physicalDown(code);
+    const changed = globalInput || tracker.physicalDown(code);
     if (changed) {
-      syncKeyVisual(code);
+      if (!globalInput) syncKeyVisual(code);
       if (!editable) {
         onVisualActivity?.(code, "physical");
       } else {
@@ -656,6 +672,7 @@ export async function mountInteractiveKeyboard(
   }
 
   function handleKeyUp(ev) {
+    if (globalInput) return;
     const code = ev.code;
     if (!code || !keyNodes.has(code)) return;
     if (tracker.physicalUp(code)) {
@@ -664,29 +681,49 @@ export async function mountInteractiveKeyboard(
   }
 
   function handleVisibilityOrBlur() {
-    clearAllVisuals();
+    if (!globalInput) clearAllVisuals();
   }
 
-  window.addEventListener("keydown", handleKeyDown, { passive: true });
-  window.addEventListener("keyup", handleKeyUp, { passive: true });
-  window.addEventListener("blur", handleVisibilityOrBlur);
-  window.addEventListener("pagehide", handleVisibilityOrBlur);
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) clearAllVisuals();
-  });
+  if (bindLocal) {
+    window.addEventListener("keydown", handleKeyDown, { passive: true });
+    window.addEventListener("keyup", handleKeyUp, { passive: true });
+    window.addEventListener("blur", handleVisibilityOrBlur);
+    window.addEventListener("pagehide", handleVisibilityOrBlur);
+  }
+  function handleVisibility() {
+    if (document.hidden && !globalInput) clearAllVisuals();
+  }
+  if (bindLocal) document.addEventListener("visibilitychange", handleVisibility);
 
   return {
     keyCount: layout.keys.length,
+    setGlobalInput(next) {
+      globalInput = Boolean(next) || !bindLocal;
+      clearAllVisuals();
+    },
+    setPhysicalSnapshot({ codes = [], caps_lock = false, revision } = {}) {
+      // IPC replies can arrive after a newer event. Never revive released keys.
+      if (Number.isFinite(revision)) {
+        if (revision <= snapshotRevision) return;
+        snapshotRevision = revision;
+      }
+      const changed = new Set([...tracker.physical, ...codes, "CapsLock"]);
+      tracker.clearPhysical();
+      for (const code of codes) if (keyNodes.has(code)) tracker.physicalDown(code);
+      if (caps_lock) tracker.physicalDown("CapsLock");
+      for (const code of changed) syncKeyVisual(code);
+    },
     clearHeld: clearAllVisuals,
     setEnabled(nextEnabled) {
       const next = Boolean(nextEnabled);
       if (next === enabled) return;
       enabled = next;
-      if (!enabled) {
+      if (!enabled && !globalInput) {
         clearAllVisuals();
       }
     },
     destroy() {
+      document.removeEventListener("visibilitychange", handleVisibility);
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("keyup", handleKeyUp);
       window.removeEventListener("blur", handleVisibilityOrBlur);

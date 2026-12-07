@@ -9,7 +9,8 @@
  * - Eight individual "S W I T C H E S" keycaps share one accessible
  *   "Browse soundpacks" control, show individual cap pressed feedback, play
  *   matching letter audition (only when enabled), and route directly to the Soundpacks sidebar.
- * - Wide "Pinned" keycap below SWITCHES expands/collapses the user's pinned
+ * - Floating keyboard switch and Pinned keycap share the footer below SWITCHES.
+ *   Pinned expands/collapses the user's pinned
  *   soundpacks (up to 4 whole cards + slice of 5th, scrolling internally to all 10).
  */
 
@@ -131,6 +132,12 @@ export async function mountQuickActions(root, { bootstrap = null } = {}) {
                 `<span class="qa-switch-cap" data-idx="${idx}" data-code="${item.code}" data-pressed="false" aria-hidden="true">${item.letter}</span>`,
             ).join("")}
           </button>
+          <button id="qaFloatingToggle" type="button" class="qa-keycap qa-floating-toggle"
+            role="switch" aria-checked="false" aria-label="Floating keyboard" title="Floating keyboard (Experimental)">
+            ${iconMarkup("keyboard")}
+            <span>Floating<br>keyboard</span>
+            <span class="qa-floating-state" aria-hidden="true"></span>
+          </button>
           <button
             id="qaPinnedToggle"
             class="qa-keycap qa-pinned-toggle"
@@ -159,6 +166,7 @@ export async function mountQuickActions(root, { bootstrap = null } = {}) {
   const switchesRow = root.querySelector("#qaSwitchesRow");
   const switchCaps = Array.from(root.querySelectorAll(".qa-switch-cap"));
   const pinnedToggle = root.querySelector("#qaPinnedToggle");
+  const floatingToggle = root.querySelector("#qaFloatingToggle");
   const pinnedPanel = root.querySelector("#qaPinnedPanel");
   const pinnedList = root.querySelector("#qaPinnedList");
   const bodyGroup = root.querySelector("#thocci-body");
@@ -184,6 +192,7 @@ export async function mountQuickActions(root, { bootstrap = null } = {}) {
   let catalog = [];
   let prefs = { pinned_packs: [] };
   let toggling = false;
+  let togglingFloating = false;
 
   function playbackReady(st = engineStatus) {
     return Boolean(st.running && st.responsive !== false);
@@ -299,7 +308,43 @@ export async function mountQuickActions(root, { bootstrap = null } = {}) {
     }
   });
 
+  function renderFloating() {
+    floatingToggle.setAttribute("aria-checked", String(Boolean(prefs.floating_keyboard)));
+    floatingToggle.disabled = togglingFloating || !engineStatus.running;
+    floatingToggle.title = !engineStatus.running ? "Turn Thocci on to use the floating keyboard"
+      : prefs.floating_keyboard ? "Floating keyboard is on" : "Floating keyboard is off (Experimental)";
+  }
+
+  floatingToggle.addEventListener("click", async () => {
+    if (togglingFloating || !engineStatus.running) return;
+    togglingFloating = true;
+    renderFloating();
+    showInlineError("");
+    try {
+      // Reconcile before toggling: settings may have changed while the popover was hidden.
+      const [freshPrefs, freshStatus] = await Promise.all([api.getUiPrefs(), api.getStatus()]);
+      prefs = { ...prefs, ...freshPrefs };
+      renderStatus(freshStatus);
+      if (!engineStatus.running) return;
+      if (!prefs.floating_keyboard && (prefs.floating_keyboard_ack_version || 0) < 1) {
+        // Use the full existing disclaimer in the dashboard, including cold opens.
+        await api.openDashboard("floating-keyboard");
+        return;
+      }
+      prefs = { ...prefs, ...await api.setFloatingKeyboard(!prefs.floating_keyboard) };
+    } catch (err) {
+      const fresh = await api.getUiPrefs().catch(() => null);
+      if (fresh) prefs = { ...prefs, ...fresh };
+      showInlineError(formatShortError(err));
+      statusSub.title = String(err);
+    } finally {
+      togglingFloating = false;
+      renderFloating();
+    }
+  });
+
   function renderPinned({ syncNative = true } = {}) {
+    renderFloating();
     const packs = resolvePinnedPacks(prefs.pinned_packs, catalog);
     const selectDisabled = !playbackReady() || switchingPack;
     const contents = packs
@@ -723,6 +768,7 @@ export async function mountQuickActions(root, { bootstrap = null } = {}) {
     unlistenCatalog,
     unlistenShown,
     unlistenHidden,
+    unlistenFloatingError,
   ] = await Promise.all([
     listenEvent("thocci://quick-actions-placement", (placement) => {
       applyPlacement(placement);
@@ -757,6 +803,10 @@ export async function mountQuickActions(root, { bootstrap = null } = {}) {
       closingPopup = false;
       trackingActive = false;
       resetEyes(true);
+    }),
+    listenEvent("thocci://floating-error", (message) => {
+      showInlineError(formatShortError(message));
+      statusSub.title = String(message);
     }),
   ]);
 
@@ -813,6 +863,7 @@ export async function mountQuickActions(root, { bootstrap = null } = {}) {
       unlistenCatalog();
       unlistenShown();
       unlistenHidden();
+      unlistenFloatingError();
     },
   };
 }

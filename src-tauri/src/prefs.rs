@@ -67,6 +67,37 @@ pub fn fit_dashboard_size_to_work_area(
     (fitted_w, fitted_h)
 }
 
+/// Persisted presentation preferences only; no keyboard input is stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FloatingKeyboardLayout {
+    pub size_percent: u16,
+    pub follow_cursor: bool,
+    /// Global AppKit logical-point origin. None means place near the cursor once.
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+}
+impl Default for FloatingKeyboardLayout {
+    fn default() -> Self {
+        Self {
+            size_percent: 100,
+            follow_cursor: true,
+            x: None,
+            y: None,
+        }
+    }
+}
+impl FloatingKeyboardLayout {
+    pub fn sanitized(mut self) -> Self {
+        self.size_percent = self.size_percent.clamp(50, 200);
+        if self.x.is_none() || self.y.is_none() {
+            self.x = None;
+            self.y = None;
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
@@ -75,6 +106,11 @@ pub struct UiPrefs {
     /// `"light"` or `"dark"`.
     pub theme: Option<String>,
     pub animate_mascot: bool,
+    pub floating_keyboard: bool,
+    pub floating_keyboard_layout: FloatingKeyboardLayout,
+    pub floating_keyboard_ack_version: u32,
+    /// Crash recovery marker; cleared on orderly shutdown. Contains no input data.
+    pub floating_keyboard_session_active: bool,
     /// Optional preferred dashboard width in logical pixels (defaults to 1160).
     pub window_width: Option<u32>,
     /// Optional preferred dashboard height in logical pixels (defaults to 806).
@@ -89,6 +125,10 @@ impl Default for UiPrefs {
             onboarding_completed: false,
             theme: None,
             animate_mascot: true,
+            floating_keyboard: false,
+            floating_keyboard_layout: FloatingKeyboardLayout::default(),
+            floating_keyboard_ack_version: 0,
+            floating_keyboard_session_active: false,
             window_width: None,
             window_height: None,
             pinned_packs: Vec::new(),
@@ -153,6 +193,14 @@ pub fn sanitize_pinned_packs(raw: Vec<String>) -> Vec<String> {
 }
 
 impl UiPrefs {
+    /// Keep an orderly restart enabled; disable only when the active-session marker survived.
+    pub fn recover_floating_keyboard(&mut self) {
+        if self.floating_keyboard_session_active {
+            self.floating_keyboard = false;
+            self.floating_keyboard_session_active = false;
+        }
+    }
+
     pub fn sanitized(mut self) -> Self {
         self.theme = match self.theme.as_deref() {
             Some("light") => Some("light".to_owned()),
@@ -165,6 +213,7 @@ impl UiPrefs {
         self.window_height = self
             .window_height
             .map(|h| h.clamp(MIN_DASHBOARD_HEIGHT, MAX_DASHBOARD_HEIGHT));
+        self.floating_keyboard_layout = self.floating_keyboard_layout.sanitized();
         self.pinned_packs = sanitize_pinned_packs(self.pinned_packs);
         self
     }
@@ -391,6 +440,9 @@ mod tests {
         assert!(!defaults.onboarding_completed);
         assert_eq!(defaults.theme, None);
         assert!(defaults.animate_mascot);
+        assert!(!defaults.floating_keyboard);
+        assert_eq!(defaults.floating_keyboard_ack_version, 0);
+        assert!(!defaults.floating_keyboard_session_active);
         assert!(defaults.pinned_packs.is_empty());
         assert_eq!(
             defaults.effective_dashboard_size(),
@@ -404,9 +456,29 @@ mod tests {
             window_width: Some(1240),
             window_height: Some(840),
             pinned_packs: vec!["creamy".to_owned(), "banana-split".to_owned()],
+            floating_keyboard: true,
+            floating_keyboard_layout: FloatingKeyboardLayout {
+                size_percent: 150,
+                follow_cursor: false,
+                x: Some(-850),
+                y: Some(120),
+            },
+            floating_keyboard_ack_version: 1,
+            floating_keyboard_session_active: true,
         })
         .unwrap();
         assert_eq!(load_prefs(), saved);
+        let patched = patch_prefs(UiPrefsPatch {
+            animate_mascot: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(patched.floating_keyboard);
+        assert_eq!(patched.floating_keyboard_layout.size_percent, 150);
+        assert!(!patched.floating_keyboard_layout.follow_cursor);
+        assert_eq!(patched.floating_keyboard_layout.x, Some(-850));
+        assert_eq!(patched.floating_keyboard_ack_version, 1);
+        assert!(patched.floating_keyboard_session_active);
         assert_eq!(saved.effective_dashboard_size(), (1240, 840));
         assert_eq!(saved.pinned_packs, vec!["creamy", "banana-split"]);
 
@@ -456,6 +528,7 @@ mod tests {
             window_width: Some(1100),
             window_height: Some(760),
             pinned_packs: vec!["stale-deleted-pack".to_owned(), "pack-1".to_owned()],
+            ..Default::default()
         })
         .unwrap();
 
@@ -534,5 +607,60 @@ mod tests {
         let (w_dpi, h_dpi) = fit_dashboard_size_to_work_area(1160, 806, 1280, 672);
         assert!(w_dpi <= 1248 && h_dpi <= 640, "got {w_dpi}x{h_dpi}");
         assert!(w_dpi >= 850 && h_dpi >= 600, "got {w_dpi}x{h_dpi}");
+    }
+}
+
+#[cfg(test)]
+mod floating_tests {
+    use super::*;
+    #[test]
+    fn unclean_overlay_exit_disables_only_the_experiment_and_preserves_acknowledgement() {
+        let mut prefs = UiPrefs {
+            floating_keyboard: true,
+            floating_keyboard_ack_version: 1,
+            floating_keyboard_session_active: true,
+            theme: Some("dark".into()),
+            ..Default::default()
+        };
+        prefs.recover_floating_keyboard();
+        assert!(!prefs.floating_keyboard);
+        assert!(!prefs.floating_keyboard_session_active);
+        assert_eq!(prefs.floating_keyboard_ack_version, 1);
+        assert_eq!(prefs.theme.as_deref(), Some("dark"));
+        assert!(prefs.animate_mascot);
+        prefs.floating_keyboard = true;
+        prefs.recover_floating_keyboard();
+        assert!(
+            prefs.floating_keyboard,
+            "clean restarts preserve the toggle"
+        );
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    #[test]
+    fn layout_defaults_migrate_partial_preferences_and_sanitize_size() {
+        let p: UiPrefs = serde_json::from_str(r#"{"animate_mascot":false}"#).unwrap();
+        assert_eq!(
+            p.floating_keyboard_layout,
+            FloatingKeyboardLayout::default()
+        );
+        let partial: FloatingKeyboardLayout =
+            serde_json::from_str(r#"{"follow_cursor":false,"size_percent":999,"x":30}"#).unwrap();
+        let clean = partial.sanitized();
+        assert_eq!(clean.size_percent, 200);
+        assert!(!clean.follow_cursor);
+        assert_eq!((clean.x, clean.y), (None, None));
+        assert_eq!(
+            FloatingKeyboardLayout {
+                size_percent: 0,
+                ..Default::default()
+            }
+            .sanitized()
+            .size_percent,
+            50
+        );
     }
 }

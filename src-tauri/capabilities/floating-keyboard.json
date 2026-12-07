@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "floating-keyboard",
+  "description": "Listen-only local events for the non-interactive floating keyboard",
+  "windows": ["floating-keyboard"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

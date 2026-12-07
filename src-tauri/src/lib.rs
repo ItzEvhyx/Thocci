@@ -4,6 +4,9 @@
 //! desktop dashboard, Quick Actions popover, and `thocci` CLI share one daemon,
 //! one pack catalog, and one volume setting while keeping UI preferences separate.
 
+mod floating;
+#[cfg(any(target_os = "macos", test))]
+mod floating_motion;
 #[cfg(target_os = "linux")]
 mod layer_shell;
 mod platform;
@@ -1027,6 +1030,7 @@ pub fn run_standalone_uninstall(args: &[String]) -> u8 {
 }
 
 pub(crate) async fn shutdown_and_exit(app: AppHandle<Wry>) {
+    floating::shutdown(&app);
     let state = app.state::<AppState>();
     state.is_quitting.store(true, Ordering::Release);
     state.playback_enabled.store(false, Ordering::Release);
@@ -1168,6 +1172,7 @@ fn ensure_main_window(
     };
     let url = match route {
         Some("soundpacks") => WebviewUrl::App("index.html?view=soundpacks".into()),
+        Some("floating-keyboard") => WebviewUrl::App("index.html?view=floating-setup".into()),
         _ => WebviewUrl::App("index.html".into()),
     };
 
@@ -1571,6 +1576,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(AppState::default())
+        .manage(floating_service())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -1613,6 +1619,8 @@ pub fn run() {
                 handle.exit(0);
                 return Ok(());
             }
+
+            floating::startup(handle);
 
             // Probe Wayland layer-shell upfront so both Dashboard and
             // `--quick-actions` cold starts use native Overlay surfaces.
@@ -1756,6 +1764,13 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            floating::set_floating_keyboard,
+            floating::floating_keyboard_ready,
+            floating::floating_keyboard_snapshot,
+            floating::floating_keyboard_layout,
+            floating::configure_floating_keyboard,
+            floating::position_floating_keyboard,
+            floating::drag_floating_keyboard,
             get_bootstrap_state,
             get_status,
             list_packs,
@@ -1812,8 +1827,16 @@ pub fn run() {
                 shutdown_sync_on_exit(app);
             }
             RunEvent::Exit => {
+                floating::shutdown(app);
                 shutdown_sync_on_exit(app);
             }
             _ => {}
         });
 }
+
+#[cfg(target_os = "macos")]
+fn floating_service() -> floating::macos::Service {
+    floating::macos::Service::default()
+}
+#[cfg(not(target_os = "macos"))]
+fn floating_service() -> () {}
