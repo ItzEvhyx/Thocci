@@ -1462,6 +1462,7 @@ pub(crate) fn current_app_exe() -> Option<PathBuf> {
     normalized.is_file().then_some(normalized)
 }
 
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn resolve_sibling_cli_exe() -> Option<PathBuf> {
     let current = current_app_exe()?;
     let sibling_name = if cfg!(windows) {
@@ -1477,11 +1478,13 @@ pub(crate) fn resolve_sibling_cli_exe() -> Option<PathBuf> {
     }
 }
 
-/// Prefer a version-matched sibling `thocci` CLI binary for the background
+/// Outside macOS, prefer a version-matched sibling `thocci` CLI for the background
 /// daemon so the headless audio engine links only ~6 libraries instead of 145
 /// GTK/WebKit shared libraries (~25 MiB RAM savings). Falls back cleanly to
 /// `thocci-app daemon ...` if no matching sibling CLI exists (e.g. dev builds
 /// or immediately after a desktop-only in-app update).
+/// macOS always uses this app image so the capture broker can authenticate its
+/// daemon with the same designated code requirement, including ad-hoc builds.
 fn resolve_daemon_exe() -> std::io::Result<PathBuf> {
     static CACHED: OnceLock<PathBuf> = OnceLock::new();
     if let Some(cached) = CACHED.get() {
@@ -1490,6 +1493,9 @@ fn resolve_daemon_exe() -> std::io::Result<PathBuf> {
         }
     }
 
+    // macOS capture IPC authenticates peers against this executable's code
+    // identity. Run the daemon from the same image, including ad-hoc dev builds.
+    #[cfg(not(target_os = "macos"))]
     if let Some(candidate) = resolve_sibling_cli_exe() {
         let _ = CACHED.set(candidate.clone());
         return Ok(candidate);
@@ -1519,6 +1525,7 @@ fn normalize_exe_path(path: PathBuf) -> PathBuf {
     path
 }
 
+#[cfg(not(target_os = "macos"))]
 fn sibling_cli_matches_version(candidate: &PathBuf) -> bool {
     let mut cmd = std::process::Command::new(candidate);
     cmd.arg("--version")
@@ -1574,9 +1581,11 @@ pub fn run() {
     #[cfg(target_os = "linux")]
     layer_shell::silence_ayatana_deprecation_warning();
 
-    tauri::Builder::default()
-        .manage(AppState::default())
-        .manage(floating_service())
+    let builder = tauri::Builder::default().manage(AppState::default());
+    #[cfg(target_os = "macos")]
+    let builder = builder.manage(floating::macos::Service::default());
+
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -1833,10 +1842,3 @@ pub fn run() {
             _ => {}
         });
 }
-
-#[cfg(target_os = "macos")]
-fn floating_service() -> floating::macos::Service {
-    floating::macos::Service::default()
-}
-#[cfg(not(target_os = "macos"))]
-fn floating_service() -> () {}

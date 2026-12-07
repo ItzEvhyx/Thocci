@@ -8,6 +8,11 @@ use std::path::{Path, PathBuf};
 const AUDIO_EXTENSIONS: &[&str] = &["ogg", "wav", "mp3", "flac"];
 
 fn main() {
+    // Intel macOS does not automatically sign linked executables. The input
+    // broker requires a verifiable image even in local/ad-hoc test builds.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-link-arg=-Wl,-adhoc_codesign");
+    }
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let packs_root = manifest_dir
         .join("..")

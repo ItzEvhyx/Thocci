@@ -1,6 +1,7 @@
 //! One macOS event tap shared by the desktop and audio daemon through private,
-//! same-user Unix sockets. Only transient physical codes cross this local IPC
+//! authenticated same-user Unix sockets. Only transient physical codes cross this local IPC
 //! boundary. No text, history, files of input, TCP, or external transport.
+use super::macos_peer::authorize_peer;
 use super::{macos::MacosTapListener, KeyCallback, KeyEvent, KeyEventKind, KeyListener};
 use crate::{Error, Result};
 use std::{
@@ -169,10 +170,12 @@ fn socket_paths() -> Result<(std::path::PathBuf, std::path::PathBuf)> {
 }
 fn connect(visual: bool) -> Result<UnixStream> {
     let (socket, _) = socket_paths()?;
+    connect_at(&socket, visual)
+}
+fn connect_at(socket: &std::path::Path, visual: bool) -> Result<UnixStream> {
     let mut stream = UnixStream::connect(socket)?;
-    if !same_user(&stream) {
-        return Err(Error::new("Input capture peer is not the current user."));
-    }
+    // Authenticate the broker before sending a role or accepting any input.
+    authorize_peer(&stream)?;
     stream.set_read_timeout(Some(Duration::from_millis(100)))?;
     stream.set_write_timeout(Some(Duration::from_millis(100)))?;
     stream.write_all(&[u8::from(visual)])?;
@@ -182,13 +185,6 @@ fn connect(visual: bool) -> Result<UnixStream> {
         return Err(Error::new("Invalid capture handshake."));
     }
     Ok(stream)
-}
-fn same_user(stream: &UnixStream) -> bool {
-    let mut uid = 0;
-    let mut gid = 0;
-    unsafe {
-        libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) == 0 && uid == libc::geteuid()
-    }
 }
 fn decode(packet: [u8; 3]) -> KeyEvent {
     KeyEvent {
@@ -265,7 +261,8 @@ fn ensure_broker_at(
             let mut idle = Instant::now();
             loop {
                 while let Ok((mut stream, _)) = server.accept() {
-                    if !same_user(&stream) {
+                    // Never acknowledge or add a client before verifying its code identity.
+                    if authorize_peer(&stream).is_err() {
                         continue;
                     }
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
@@ -326,7 +323,6 @@ mod tests {
     fn private_stream_fans_out_codes_only_to_the_requested_role() {
         let (audio_server, mut audio) = UnixStream::pair().unwrap();
         let (visual_server, mut visual) = UnixStream::pair().unwrap();
-        assert!(same_user(&audio));
         audio
             .set_read_timeout(Some(Duration::from_millis(20)))
             .unwrap();
@@ -364,12 +360,166 @@ mod tests {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+    use std::process::{Child, Command, Stdio};
+
+    struct ForeignPeer(Child);
+    impl Drop for ForeignPeer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
     struct FakeTap;
     impl KeyListener for FakeTap {
         fn start(&mut self, _: KeyCallback) -> Result<()> {
             Ok(())
         }
         fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn trusted_subscriber_child() {
+        // Invoked in a second process by the authentication regression below.
+        let Some(socket) = std::env::var_os("THOCCI_TEST_CAPTURE_SOCKET") else {
+            return;
+        };
+        let mut stream = connect_at(std::path::Path::new(&socket), true).unwrap();
+        let mut packet = [0; 3];
+        stream.read_exact(&mut packet).unwrap();
+        assert_eq!(
+            decode(packet),
+            KeyEvent {
+                code: 125,
+                kind: KeyEventKind::Down
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_same_user_foreign_subscriber_before_ack_or_synthetic_events() {
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/thocci-auth-subscriber-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let socket = dir.join("capture.sock");
+        let saved_clients = Arc::new(Mutex::new(None));
+        ensure_broker_at((socket.clone(), dir.join("owner.lock")), |clients| {
+            *saved_clients.lock().unwrap() = Some(clients.clone());
+            Ok(Box::new(FakeTap))
+        })
+        .unwrap();
+
+        // nc is a genuinely different signed executable under this test's UID.
+        // No native keyboard tap is created; publish only a synthetic test code.
+        let mut foreign = ForeignPeer(
+            Command::new("/usr/bin/nc")
+                .args(["-w", "2", "-U"])
+                .arg(&socket)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let _ = foreign.0.stdin.take().unwrap().write_all(&[1]);
+        let mut received = Vec::new();
+        foreign
+            .0
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut received)
+            .unwrap();
+        assert!(
+            received.is_empty(),
+            "foreign process must not receive even an acknowledgement"
+        );
+
+        // A second process from the trusted image must complete both checks;
+        // accepting only same-process connections would break the real daemon.
+        let mut trusted = ForeignPeer(
+            Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "input::macos_shared::lifecycle_tests::trusted_subscriber_child",
+                ])
+                .env("THOCCI_TEST_CAPTURE_SOCKET", &socket)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let clients = saved_clients.lock().unwrap().as_ref().unwrap().clone();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while clients.lock().unwrap().is_empty() && Instant::now() < deadline {
+            assert!(
+                trusted.0.try_wait().unwrap().is_none(),
+                "trusted child must authenticate"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(clients.lock().unwrap().len(), 1);
+        let event = KeyEvent {
+            code: 125,
+            kind: KeyEventKind::Down,
+        };
+        publish(&clients, true, event);
+        assert!(trusted.0.wait().unwrap().success());
+        drop(trusted);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while socket.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!socket.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_same_user_foreign_broker_before_sending_role() {
+        let dir =
+            std::path::PathBuf::from(format!("/tmp/thocci-auth-owner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let socket = dir.join("capture.sock");
+        let mut foreign = ForeignPeer(
+            Command::new("/usr/bin/nc")
+                .args(["-l", "-U"])
+                .arg(&socket)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !socket.exists() && Instant::now() < deadline {
+            assert!(
+                foreign.0.try_wait().unwrap().is_none(),
+                "foreign test broker must start"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(socket.exists());
+        assert!(
+            connect_at(&socket, true).is_err(),
+            "same UID alone cannot authenticate a broker"
+        );
+        let mut received = Vec::new();
+        foreign
+            .0
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut received)
+            .unwrap();
+        assert!(
+            received.is_empty(),
+            "the client must not send a role to an unauthenticated broker"
+        );
+        drop(foreign);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn broker_has_one_owner_and_releases_capture_when_the_last_client_leaves() {

@@ -207,6 +207,8 @@ mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
+mod macos_peer;
+#[cfg(target_os = "macos")]
 mod macos_shared;
 #[cfg(windows)]
 mod windows;

@@ -2,33 +2,43 @@
 
 Thocci now has an optional **Floating keyboard** switch, defaulting off, directly between **Stereo audio** and **Setup guide**. It uses the existing keyboard renderer, layout, highlighting and theme tokens in a compact macOS overlay. **Customize…** adds a 50–200% size control and optional fixed placement, and the shared Escape key now includes the original Thocci vector mark.
 
-## Contribution review — 7 December 2026
+## Contribution follow-up — 7 December 2026
 
-**Status: local implementation reviewed; two blockers remain before requesting maintainer review.** This review includes the tracked diff and the new untracked implementation, capability, browser-test and report files. This preparation step changes this report only; it does not fix the findings below or create a commit, feature push or pull request.
+The two code findings from the final review have been addressed locally. Actual Windows/Linux CI results and live macOS window/permission QA are still pending. These changes are uncommitted on `feat/feat-floating-keyboard`; no push or PR action was performed during this follow-up.
 
-### P1 — Authenticate both ends of the shared input broker
+### Input broker authentication
 
-`crates/thocci-core/src/input/macos_shared.rs:267–285` accepts a subscriber after checking only its Unix user ID and a caller-selected one-byte role. The client-side `connect` function likewise checks only the server's user ID. Directory mode 0700 and socket mode 0600 exclude other users but do not distinguish applications running under the same login.
+The previous broker accepted peers based only on their Unix user ID. The client and server now both call `macos_peer::authorize_peer` before sending a role, acknowledging a connection or publishing input. It obtains the connection's kernel audit token with `LOCAL_PEERTOKEN`, resolves the actual peer through Security.framework, validates the running code against this process's designated code requirement, and compares the verified code hashes. Matching a UID, process name, path or caller-provided role is insufficient. Pinning the build also rejects an older broker with the same signing identifier. Missing tokens, missing/invalid signatures and mismatched builds fail closed.
 
-Consequently, another process under that user can subscribe to physical key codes while Thocci owns the authorized event tap, without establishing that it is a Thocci process authorized to consume those events. A same-user process can also impersonate the broker. This affects macOS audio capture even when the floating keyboard is disabled, because the existing audio listener now uses this broker. Physical codes and down/up events are sensitive even though no text is reconstructed or stored by Thocci.
+The macOS desktop now launches its audio daemon from the same app executable, so both processes have the same verified build identity. Linux/Windows retain their existing sibling-CLI daemon selection. A separately launched CLI daemon or older build must be stopped before using the desktop overlay; mixed executable identities are deliberately rejected rather than trusted by filename or version output. This can require quitting the old daemon and reopening the app after rebuilding or updating.
 
-Before shipping, restrict both subscribers and broker ownership to authenticated, authorized Thocci processes, or redesign the capture-sharing boundary so arbitrary same-user processes cannot receive or inject the stream. Keep a regression that rejects an unauthorized same-user peer using synthetic events only. Existing broker tests establish role isolation and ownership mechanics, not application authentication. This finding comes from inspecting the handshake and publish path; no live keystrokes were collected during this review.
+macOS build scripts request linker ad-hoc signing for local executables and tests, including Intel builds where this is not automatic. No developer certificate is required for local ad-hoc builds. Release signing/notarization remains a separate packaging step; this change neither supplies a release certificate nor claims notarization. Production package validation and Intel runtime testing remain pending.
 
-### P1 — Restore non-macOS compatibility with the CI lint policy
+Synthetic-only regressions use a fake tap: a different signed executable under the same user is rejected as a subscriber before acknowledgement, a fake broker is rejected before the client sends its role, and a second process from the trusted test executable receives a synthetic physical-code event successfully. Existing role isolation, single ownership and idle cleanup coverage remains. No physical keyboard capture is started by these broker tests.
 
-The upstream CI matrix runs `cargo clippy --workspace --all-targets -- -D warnings` on Linux, Windows and macOS. `src-tauri/src/lib.rs:1842` explicitly returns `()`, which triggers `clippy::unused_unit` on the non-macOS branch. Also, `src-tauri/src/floating.rs:4` imports `tauri::Manager` unconditionally although its uses are macOS-only; `ACK_VERSION` is similarly only used by macOS code.
+### Cross-platform CI preparation
 
-A minimal compiler probe reproduced the unit-return lint. A temporary copy of `floating.rs` with its platform branches selected as non-macOS reproduced the unused `Manager` import with warnings denied. These are targeted probes on the installed macOS toolchain, not full Windows/Linux builds. Remove the explicit unit return and scope macOS-only imports/constants appropriately, then run the actual Linux/Windows CI jobs before marking the contribution ready.
+`tauri::Manager` and `ACK_VERSION` are now scoped to macOS. The macOS service is registered only on macOS, removing the non-macOS unit-return helper and avoiding a unit argument to Tauri's state manager. The non-macOS command implementations remain available and retain their unsupported-platform responses.
 
-### Nonblocking cleanup
+The existing GitHub Actions three-OS matrix is preserved. CI now also runs on `feat/**` and `fix/**` pushes and PRs targeting `staging`, in addition to its previous `main` coverage. Manual dispatch is enabled. Once this follow-up is committed and pushed to the feature branch, GitHub-hosted macOS, Ubuntu and Windows runners can perform the native checks; no extra laptops are required. No hosted CI run was initiated or observed here.
 
-The three modified generated PNGs (`src-tauri/icons/128x128.png`, `128x128@2x.png`, and `icon.png`) have exactly the same decoded RGBA pixels as HEAD. Their byte differences are asset-generation noise; exclude them from the contribution unless a separate icon change is intended. They remain untouched by this review.
+### Follow-up validation
 
-### Review validation
+- Final macOS workspace validation: all 89 Rust tests passed (29 app, 3 CLI, 1 CLI integration, 56 core), including mutual authentication between separate processes and rejection of foreign peers. All 23 Node UI tests, all-target Clippy with warnings denied, Rust formatting and whitespace checks passed.
+- A temporary compiler harness selected the non-macOS branches of `floating.rs` and passed all-target Clippy with warnings denied. This checks those branches on the local toolchain; it is not a Windows/Linux native build.
+- CI YAML parses successfully and retains the macOS/Ubuntu/Windows matrix. Hosted Windows/Linux results remain pending until the feature branch is pushed.
+- Chromium/WebKit feature suites passed during earlier implementation work. UI files were not changed in this follow-up, so those browser suites were not rerun.
 
-- Reran during this review: all 23 Node UI tests, macOS workspace Clippy with all targets and warnings denied, Rust formatting, and `git diff --check` — passed.
-- Previous implementation validation is recorded below: 86 Rust tests and full Chromium/WebKit integration suites passed. Those suites were not rerun during this report-only review.
-- Windows/Linux native builds and live macOS permissions, window interaction, Secure Input, Spaces and multi-display checks remain unverified. Passing macOS checks does not clear the non-macOS finding or prove the broker privacy boundary.
+### Files changed in this follow-up
+
+- `crates/thocci-core/src/input/macos_peer.rs`: native mutual peer authentication.
+- `crates/thocci-core/src/input/{macos_shared,mod}.rs`: enforce authentication and exercise synthetic IPC regressions.
+- `src-tauri/src/{floating,lib}.rs`: platform scoping, macOS-only service registration and same-image daemon launch.
+- `crates/thocci-core/build.rs`, `crates/thocci-cli/build.rs`, `src-tauri/build.rs`: macOS linker ad-hoc signing.
+- `.github/workflows/ci.yml`: feature/staging/manual CI entry points.
+- `report.md`: record corrections, validation and remaining limits. No UI, soundpack, logo, audio mixer or in-app credit changes were made in this follow-up.
+
+The three previously generated PNG differences (`src-tauri/icons/128x128.png`, `128x128@2x.png`, and `icon.png`) have identical decoded pixels to the original base. Removing that byte-only contribution noise remains optional cleanup; this follow-up leaves them alone.
 
 ## Behavior
 
@@ -93,18 +103,18 @@ The full Chromium and WebKit integration suites pass. Browser tests exercise all
 | `scripts/prepare-ui.mjs` | Bundle the existing Thocci vector for the shared Escape key |
 | `.gitignore`, `report.md` | Keep this implementation report reviewable |
 
-The desktop and audio daemon share one native macOS event tap through a broker owned by whichever process starts capture first. An exclusive owner lock prevents duplicate taps. Unix sockets restricted to the current user carry transient physical codes to separate audio and visual subscribers; this restriction does not authenticate applications, as described in the blocking review finding above. No input is written to disk or sent over a network. Slow subscribers are disconnected rather than blocking capture. Subscribers reconnect and can acquire capture ownership if the owner exits. Closing the last subscriber stops the tap and removes the socket after a short idle grace period. Both WebViews use the desktop's single visual subscriber and one tracking worker.
+The desktop and audio daemon share one native macOS event tap through a broker owned by whichever process starts capture first. An exclusive owner lock prevents duplicate taps. Mutually authenticated Unix sockets carry transient physical codes to separate audio and visual subscribers. Account restrictions are supplemented by kernel audit tokens, dynamic code-signature validation and matching build hashes, as described above. No input is written to disk or sent over a network. Slow subscribers are disconnected rather than blocking capture. Subscribers reconnect and can acquire capture ownership if the owner exits. Closing the last subscriber stops the tap and removes the socket after a short idle grace period. Both WebViews use the desktop's single visual subscriber and one tracking worker.
 
 The keyboard's resting appearance is neutral white/light gray or charcoal. Blue belongs only to the reused transient pressed-key styling, not the resting design. Final overlay previews have all keys released.
 
-Audio mixing, playback, daemon control, soundpacks, mascot design, application branding and existing keyboard geometry were not changed beyond the requested Escape-key mark. Audio capture now subscribes to the shared broker, which changes capture ownership, event delivery and its trust boundary. Filtering/mapping coverage passes on macOS, and sided modifier handling is reserved for visual subscribers; live capture and audio behavior still need manual verification.
+Audio mixing, playback, daemon control, soundpacks, mascot design, application branding and existing keyboard geometry were not changed beyond the requested Escape-key mark. Audio capture now subscribes to the authenticated shared broker, which changes capture ownership, event delivery and its trust boundary. Filtering/mapping coverage passes on macOS, and sided modifier handling is reserved for visual subscribers; live capture and audio behavior still need manual verification.
 
 ## Validation
 
 - `npm run build:ui` — passed. The existing source branding assets are reused unchanged. Running the asset-preparation command regenerates the existing PNG app icons, as it already did before this follow-up.
 - `npm run test:ui` — all 23 existing UI tests passed.
-- `cargo test --workspace --offline --no-fail-fast` — all 86 Rust tests passed, including placement, spring behavior at 30/60/120 Hz, Reduce Motion/wake reset, preference persistence/migration, size bounds and proportional scaling, fixed-display selection/recovery, native drag direction and normalized grab anchoring, crash recovery, sided modifiers, mapping round trips, broker role isolation, exclusive ownership, idle cleanup and Quick Actions command-source validation. The existing control-server test needs loopback access outside the restrictive sandbox.
-- `cargo clippy --workspace --all-targets --offline -- -D warnings` — passed on macOS only. Non-macOS branches have the blocking lint issues identified above.
+- `cargo test --workspace --offline --no-fail-fast` — all 89 Rust tests passed, including placement, spring behavior at 30/60/120 Hz, Reduce Motion/wake reset, preference persistence/migration, size bounds and proportional scaling, fixed-display selection/recovery, native drag direction and normalized grab anchoring, crash recovery, sided modifiers, mapping round trips, broker mutual authentication and foreign-peer rejection, role isolation, exclusive ownership, idle cleanup and Quick Actions command-source validation. Broker/control-server tests need local socket access outside the restrictive sandbox.
+- `cargo clippy --workspace --all-targets --offline -- -D warnings` — passed on macOS only. The identified non-macOS lint issues are fixed locally; hosted Windows/Linux checks remain pending.
 - `cargo fmt --all -- --check` and `git diff --check` — passed.
 - Full Chromium and WebKit integration — passed (including real slider thumb dragging, track clicks, keyboard arrows, saved values and the custom volume regression): settings order/default, size preview without per-frame persistence, saved size/follow settings on reopen, normalized grab points in all four drag directions, mouse-up-before-Done ordering and Done restoring passive mode, vector Escape mark in both keyboard instances, proportional resizing, closed disclaimer visibility, Cancel/Escape/Enable, unsupported-platform error, chord and Caps Lock snapshots, stale snapshot rejection, releases, passive input, preserved local activity/typing callbacks, 78-key overlay rendering, live system light/dark changes, Reduce Motion and absence of audio calls.
 - Quick Actions Chromium and WebKit integration — passed: compact non-overlapping layout, off-state graying and click prevention in both surfaces, re-enabling when Thocci is on, retained preference, master-off changes during in-flight requests, shared preference events, single-flight rapid clicks, permission failures, pinned expansion, first-use routing to the full disclaimer on cold and warm dashboard opens, and Cancel leaving the feature off. Off/on screenshots were visually reviewed.
@@ -121,4 +131,4 @@ Native transparency requires Tauri's `macos-private-api` feature and `macOSPriva
 
 ## Git state
 
-Created and published `staging` from fetched `origin/main` at `eb0a259fbe9722526c23a776ff1611b5569d6179`, as requested. Created `feat/feat-floating-keyboard` from `origin/staging` without a base-branch upstream. Feature changes remain local and uncommitted. No feature push, pull request, merge, release or deployment was performed.
+Created and published `staging` from fetched `origin/main` at `eb0a259fbe9722526c23a776ff1611b5569d6179`, as requested. Created `feat/feat-floating-keyboard` from `origin/staging` without a base-branch upstream. The initial feature is now committed at `80aaea7` and the local branch tracks `origin/feat/feat-floating-keyboard`. This authentication/CI follow-up remains uncommitted and unpushed. No PR creation, merge, release or deployment was performed by this follow-up; current remote PR state was not inspected.

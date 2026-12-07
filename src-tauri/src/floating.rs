@@ -1,8 +1,11 @@
 //! Opt-in visual-only keyboard service. No audio, text, history, files of input, or network.
 //! One capture listener is owned by this service, independent of the external audio daemon.
 use crate::prefs::{self, FloatingKeyboardLayout};
-use tauri::{AppHandle, Emitter, Manager, Wry};
+#[cfg(target_os = "macos")]
+use tauri::Manager;
+use tauri::{AppHandle, Emitter, Wry};
 
+#[cfg(target_os = "macos")]
 pub const ACK_VERSION: u32 = 1;
 
 fn validate_toggle_source(label: &str, acknowledged: bool) -> Result<(), String> {
